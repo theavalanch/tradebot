@@ -15,6 +15,7 @@ backend/data/*.db
 node_modules/
 frontend/dist/
 .vercel/
+.netlify/
 
 # OS / Editor
 .vscode/
