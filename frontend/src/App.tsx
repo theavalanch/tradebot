@@ -336,12 +336,12 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex gap-2 mb-4 text-xs">
+          <div className="grid grid-cols-4 gap-1.5 mb-4 text-xs">
             {(['login', 'register', 'verify', 'reset'] as const).map((m) => (
               <button
                 key={m}
                 onClick={() => { setAuthMode(m); setAuthErr(''); setAuthMsg(''); }}
-                className={`px-3 py-1.5 rounded-lg capitalize ${authMode === m ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'}`}
+                className={`px-2 py-2 rounded-lg capitalize text-center ${authMode === m ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'}`}
               >
                 {m}
               </button>
@@ -831,18 +831,18 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="flex items-center justify-between gap-3 pt-1">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
                 <span className="text-xs font-semibold text-white">
                   {analysisModal.direction === 'WAIT'
                     ? `AI advises WAIT (lean ${String(analysisModal.suggested_side || 'BUY')}). Execute anyway?`
                     : `Should Acebot execute this ${String(analysisModal.direction)} trade on MT5?`}
                 </span>
-                <div className="flex gap-2">
-                  <button onClick={() => void handleModalCancel()} className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">No</button>
+                <div className="flex gap-2 justify-end">
+                  <button onClick={() => void handleModalCancel()} className="flex-1 sm:flex-none px-3.5 py-2.5 sm:py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">No</button>
                   <button
                     onClick={() => void handleModalExecute()}
                     disabled={busy || ['VIEW_ONLY', 'PAUSE_TRADING', 'DISCONNECTED'].includes(permissionMode) || !Boolean((analysisModal.feasibility as Record<string, unknown> | undefined)?.allowed)}
-                    className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs"
+                    className="flex-1 sm:flex-none px-4 py-2.5 sm:py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-semibold text-xs"
                   >
                     Yes, Execute
                   </button>
