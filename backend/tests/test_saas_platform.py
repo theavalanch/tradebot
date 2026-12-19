@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime, timedelta, timezone
+
+# Ensure tests always run against an isolated local SQLite DB, never production Neon Postgres
+os.environ["DATABASE_URL"] = "sqlite:///./data/test_saas.db"
 
 import pytest
 from fastapi.testclient import TestClient

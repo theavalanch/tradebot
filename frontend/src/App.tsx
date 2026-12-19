@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, connectRealtimeWS, getAuthToken, setAuthToken } from './api';
+import LandingPage from './LandingPage';
 
 type User = { id: string; email: string; full_name: string; role: string; is_verified: boolean };
 type Tab = 'overview' | 'trading' | 'mt5' | 'risk' | 'backtest' | 'admin';
@@ -38,6 +39,7 @@ const PERMISSION_LABELS: Record<string, { label: string; desc: string }> = {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
+  const [showLanding, setShowLanding] = useState(true);
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'verify' | 'reset'>('login');
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
@@ -302,17 +304,36 @@ export default function App() {
   }
 
   if (!user) {
+    if (showLanding) {
+      return (
+        <LandingPage
+          onGetStarted={(mode) => {
+            setAuthMode(mode);
+            setAuthErr('');
+            setAuthMsg('');
+            setShowLanding(false);
+          }}
+          canInstall={Boolean(installPrompt)}
+          onInstall={() => void handleInstallApp()}
+        />
+      );
+    }
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl">
-          <div className="flex items-center gap-3 mb-6">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
-              <Activity className="w-5 h-5" />
+          <div className="flex items-center justify-between gap-3 mb-6">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-400 flex items-center justify-center">
+                <Activity className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-lg font-bold text-white">Acebot AI Trading SaaS</h1>
+                <p className="text-xs text-slate-400">by The Avalanche Ace</p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-lg font-bold text-white">Acebot AI Trading SaaS</h1>
-              <p className="text-xs text-slate-400">Multi-Tenant MT5 &amp; Leverage-Aligned AI Platform</p>
-            </div>
+            <button onClick={() => setShowLanding(true)} className="text-xs text-slate-400 hover:text-white">
+              ← Home
+            </button>
           </div>
 
           <div className="flex gap-2 mb-4 text-xs">
