@@ -1,10 +1,7 @@
-const CACHE_NAME = 'acebot-shell-v1';
-const SHELL_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE_NAME = 'acebot-shell-v2';
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting()),
-  );
+  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
@@ -23,12 +20,12 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(event.request)
       .then((res) => {
-        if (res.ok && url.origin === self.location.origin) {
+        if (res.ok && url.origin === self.location.origin && !url.pathname.endsWith('.html')) {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         }
         return res;
       })
-      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('/index.html'))),
+      .catch(() => caches.match(event.request)),
   );
 });

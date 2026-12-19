@@ -15,11 +15,5 @@
         { "key": "Cache-Control", "value": "public, max-age=3600" }
       ]
     }
-  ],
-  "rewrites": [
-    {
-      "source": "/((?!assets/|icons/|sw\\.js|manifest\\.webmanifest).*)",
-      "destination": "/index.html"
-    }
   ]
 }
