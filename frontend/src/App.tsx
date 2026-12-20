@@ -18,7 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { api, connectRealtimeWS, getAuthToken, setAuthToken } from './api';
+import { api, connectRealtimeWS, getApiBase, getAuthToken, setApiBase, setAuthToken } from './api';
 import LandingPage from './LandingPage';
 
 type User = { id: string; email: string; full_name: string; role: string; is_verified: boolean };
@@ -47,6 +47,8 @@ export default function App() {
   const [tokenInput, setTokenInput] = useState('');
   const [authMsg, setAuthMsg] = useState('');
   const [authErr, setAuthErr] = useState('');
+  const [apiUrlInput, setApiUrlInput] = useState(() => getApiBase());
+  const [showApiConfig, setShowApiConfig] = useState(false);
 
   const [tab, setTab] = useState<Tab>('overview');
   const [mt5Account, setMt5Account] = useState<Record<string, unknown> | null>(null);
@@ -371,6 +373,38 @@ export default function App() {
               {authMode === 'reset' && (tokenInput ? 'Set New Password' : 'Request Reset Token')}
             </button>
           </form>
+
+          <div className="mt-4 pt-3 border-t border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowApiConfig(!showApiConfig)}
+              className="text-[11px] text-slate-400 hover:text-emerald-400"
+            >
+              {showApiConfig ? 'Hide Server URL' : `Backend Server: ${getApiBase()}`}
+            </button>
+            {showApiConfig && (
+              <div className="mt-2 flex gap-2">
+                <input
+                  className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                  placeholder="https://your-backend-url"
+                  value={apiUrlInput}
+                  onChange={(e) => setApiUrlInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiBase(apiUrlInput);
+                    setAuthMsg(`Backend URL saved: ${getApiBase()}`);
+                    setAuthErr('');
+                    setShowApiConfig(false);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold"
+                >
+                  Save
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     );

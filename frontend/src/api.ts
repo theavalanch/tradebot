@@ -1,4 +1,14 @@
-const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://127.0.0.1:8000';
+const DEFAULT_API_BASE = import.meta.env.VITE_API_BASE ?? 'http://127.0.0.1:8000';
+
+export function getApiBase(): string {
+  return (localStorage.getItem('acebot_api_base') || DEFAULT_API_BASE).replace(/\/+$/, '');
+}
+
+export function setApiBase(url: string) {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (clean) localStorage.setItem('acebot_api_base', clean);
+  else localStorage.removeItem('acebot_api_base');
+}
 
 let authToken: string | null = sessionStorage.getItem('northstar_jwt');
 
@@ -13,7 +23,7 @@ export function getAuthToken(): string | null {
 }
 
 export function connectRealtimeWS(token: string, onEvent: (ev: { event: string; data: Record<string, unknown> }) => void): WebSocket {
-  const wsBase = API_BASE.replace(/^http/, 'ws');
+  const wsBase = getApiBase().replace(/^http/, 'ws');
   const ws = new WebSocket(`${wsBase}/ws/${encodeURIComponent(token)}`);
   ws.onmessage = (msg) => {
     try {
@@ -26,9 +36,9 @@ export function connectRealtimeWS(token: string, onEvent: (ev: { event: string; 
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Bypass-Tunnel-Reminder': 'true' };
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
-  const res = await fetch(`${API_BASE}${path}`, { ...init, headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) } });
+  const res = await fetch(`${getApiBase()}${path}`, { ...init, headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) } });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error((data as { detail?: string }).detail || `Request failed (${res.status})`);
