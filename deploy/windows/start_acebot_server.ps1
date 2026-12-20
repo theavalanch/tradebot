@@ -20,13 +20,16 @@ if (-not (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction Silent
 }
 
 # 2. Expose HTTPS endpoint (uses cloudflared if installed, otherwise localhost.run SSH tunnel)
-$Cloudflared = Get-Command cloudflared -ErrorAction SilentlyContinue
-if ($Cloudflared) {
+$CloudflaredPath = (Get-Command cloudflared -ErrorAction SilentlyContinue).Source
+if (-not $CloudflaredPath) {
+    $CloudflaredPath = @("C:\Program Files (x86)\cloudflared\cloudflared.exe", "C:\Program Files\cloudflared\cloudflared.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if ($CloudflaredPath) {
     $TunnelToken = $env:CLOUDFLARE_TUNNEL_TOKEN
     if ($TunnelToken) {
-        Start-Process -FilePath $Cloudflared.Source -ArgumentList "tunnel run --token $TunnelToken" -WindowStyle Hidden -RedirectStandardOutput $TunnelLog
+        Start-Process -FilePath $CloudflaredPath -ArgumentList "tunnel run --token $TunnelToken" -WindowStyle Hidden -RedirectStandardOutput $TunnelLog -RedirectStandardError (Join-Path $LogDir "tunnel.err.log")
     } else {
-        Start-Process -FilePath $Cloudflared.Source -ArgumentList "tunnel --url http://127.0.0.1:8000" -WindowStyle Hidden -RedirectStandardOutput $TunnelLog
+        Start-Process -FilePath $CloudflaredPath -ArgumentList "tunnel --url http://127.0.0.1:8000" -WindowStyle Hidden -RedirectStandardOutput $TunnelLog -RedirectStandardError (Join-Path $LogDir "tunnel.err.log")
     }
 } else {
     Start-Process -FilePath "ssh.exe" `
