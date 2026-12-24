@@ -152,8 +152,52 @@ def report_execution(req: ExecutionReportRequest, authorization: str | None = He
     command = db.query(ExecutionCommand).filter(ExecutionCommand.id == req.command_id, ExecutionCommand.connector_device_id == device.id, ExecutionCommand.user_id == device.user_id).first()
     if not command:
         raise HTTPException(status_code=404, detail="Execution command not found for this connector.")
-    if command.status in {"EXECUTED", "FAILED", "REJECTED", "EXPIRED", "CANCELLED"}:
+    if command.status in {"EXECUTED", "FAILED", "REJECTED", "EXPIRED", "CANCELLED", "RECONCILIATION_REQUIRED"}:
         return {"accepted": True, "status": command.status, "duplicate_report": True}
+    if command.status != "CLAIMED":
+        raise HTTPException(status_code=409, detail=f"Command is not claimed (status={command.status}).")
+    payload = json.loads(command.payload_json)
+    if req.outcome == "EXECUTED":
+        if not req.broker_ticket:
+            raise HTTPException(status_code=422, detail="An executed order report must include its broker ticket.")
+        if payload.get("mode") != "mt5" or not payload.get("proposal_id"):
+            raise HTTPException(status_code=422, detail="Unsupported execution payload.")
+        proposal = db.query(TradeProposal).filter(
+            TradeProposal.id == payload["proposal_id"],
+            TradeProposal.user_id == device.user_id,
+            TradeProposal.mt5_account_id == device.mt5_account_id,
+        ).with_for_update().first()
+        if not proposal:
+            raise HTTPException(status_code=404, detail="Linked trade proposal not found.")
+        existing = db.query(Trade).filter(Trade.proposal_id == proposal.id).first()
+        if not existing:
+            result = req.broker_result or {}
+            fill_price = float(result.get("price") or proposal.entry_price)
+            trade = Trade(
+                user_id=device.user_id,
+                mt5_account_id=device.mt5_account_id,
+                proposal_id=proposal.id,
+                ticket=req.broker_ticket,
+                symbol=proposal.symbol,
+                side=proposal.side,
+                mode="mt5",
+                volume=proposal.volume,
+                entry_price=fill_price,
+                stop_loss=proposal.stop_loss,
+                take_profit=proposal.take_profit,
+                status="OPEN",
+            )
+            db.add(trade)
+        proposal.status = "EXECUTED"
+        proposal.rejection_reason = None
+    elif payload.get("proposal_id"):
+        proposal = db.query(TradeProposal).filter(
+            TradeProposal.id == payload["proposal_id"],
+            TradeProposal.user_id == device.user_id,
+        ).first()
+        if proposal and proposal.status == "QUEUED":
+            proposal.status = "FAILED"
+            proposal.rejection_reason = req.message or "Connector could not execute the order."
     command.status = req.outcome
     command.result_json = json.dumps({"broker_ticket": req.broker_ticket, "message": req.message, "broker_result": req.broker_result})
     command.completed_at = utcnow()

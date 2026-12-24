@@ -28,6 +28,7 @@ from app.models.domain import (
 from app.services.audit import record_audit
 from app.services.mt5_worker import MT5WorkerClient, MT5WorkerUnavailable
 from app.services.redis_bus import realtime_bus
+from app.services.execution_queue import enqueue_execution_command
 
 router = APIRouter(prefix="/api", tags=["trading"], dependencies=[Depends(enforce_rate_limit)])
 
@@ -476,33 +477,48 @@ def approve_proposal(
     if not acc:
         raise HTTPException(status_code=400, detail="MT5 account not found.")
 
-    ticket = None
-    fill_price = prop.entry_price
     if req.mode in ("live", "mt5"):
-        if acc.account_mode == "live" and not settings.allow_live_mt5_execution:
-            raise HTTPException(status_code=403, detail="Live MT5 execution is disabled on server configuration.")
-        pw = decrypt_secret(acc.encrypted_password)
+        # Cloud services must never call the Windows-only MT5 terminal directly.
+        # Live accounts remain blocked until a separately validated live rollout.
+        if acc.account_mode == "live" or req.mode == "live":
+            raise HTTPException(status_code=403, detail="Live execution is disabled. Use a demo MT5 account.")
+        perm = db.query(TradingPermission).filter(TradingPermission.user_id == user.id).first()
+        if not perm or perm.mode != "APPROVAL_MODE":
+            raise HTTPException(status_code=403, detail="Switch trading permission to APPROVAL_MODE before approving an order.")
         try:
-            worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
-            res = worker.place_order(prop.symbol, prop.side, prop.volume, prop.stop_loss, prop.take_profit)
-            ticket = res["ticket"]
-            fill_price = res["price"]
-        except MT5WorkerUnavailable as exc:
-            prop.status = "FAILED"
-            prop.rejection_reason = str(exc)
-            db.commit()
+            command = enqueue_execution_command(
+                db,
+                user_id=user.id,
+                mt5_account_id=acc.id,
+                command_type="PLACE_APPROVED_ORDER",
+                payload={
+                    "proposal_id": prop.id,
+                    "symbol": prop.symbol,
+                    "side": prop.side.lower(),
+                    "volume": float(prop.volume),
+                    "stop_loss": float(prop.stop_loss),
+                    "take_profit": float(prop.take_profit),
+                    "mode": "mt5",
+                },
+                ttl_seconds=60,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        prop.status = "QUEUED"
+        db.commit()
+        realtime_bus.publish_sync(user.id, "execution_queued", {"command_id": command.id, "proposal_id": prop.id})
+        return {"status": "QUEUED", "command_id": command.id, "proposal_id": prop.id, "message": "Order will be sent by your Windows connector after final local validation."}
 
     tr = Trade(
         user_id=user.id,
         mt5_account_id=acc.id,
         proposal_id=prop.id,
-        ticket=ticket,
+        ticket=None,
         symbol=prop.symbol,
         side=prop.side,
-        mode=req.mode,
+        mode="paper",
         volume=prop.volume,
-        entry_price=fill_price,
+        entry_price=prop.entry_price,
         stop_loss=prop.stop_loss,
         take_profit=prop.take_profit,
         status="OPEN",
@@ -511,7 +527,7 @@ def approve_proposal(
     db.add(tr)
     db.commit()
     db.refresh(tr)
-    record_audit(db, "PROPOSAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"mode": req.mode})
+    record_audit(db, "PROPOSAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"mode": "paper"})
     return {"status": "EXECUTED", "trade_id": tr.id, "entry_price": tr.entry_price}
 
 
