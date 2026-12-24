@@ -85,6 +85,8 @@ class RiskSetting(Base):
         default='["EURUSD","GBPUSD","USDJPY","AUDUSD","NZDUSD","USDCAD","USDCHF","EURJPY","GBPJPY","EURGBP","XAUUSD","XAGUSD","BTCUSD","ETHUSD"]',
         nullable=False,
     )
+    trading_hours_start: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    trading_hours_end: Mapped[int] = mapped_column(Integer, default=23, nullable=False)
     emergency_stop: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -253,4 +255,16 @@ class AccountTradingAuthorization(Base):
     consent_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class ConnectorTelemetry(Base):
+    __tablename__ = "connector_telemetry"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    mt5_account_id: Mapped[str] = mapped_column(String(36), ForeignKey("mt5_accounts.id", ondelete="CASCADE"), unique=True, index=True, nullable=False)
+    open_positions_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    historical_deals_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    market_data_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
