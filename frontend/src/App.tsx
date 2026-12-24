@@ -421,24 +421,42 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col md:flex-row">
-      <header className="md:hidden sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-3 py-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0"><Activity className="w-4 h-4" /></div>
-          <div className="min-w-0">
-            <div className="font-bold text-sm leading-tight">Acebot</div>
-            <div className="text-[10px] text-slate-400 truncate">{user.email}</div>
+      <header className="md:hidden sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800">
+        <div className="px-3 py-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-400 flex items-center justify-center shrink-0"><Activity className="w-4 h-4" /></div>
+            <div className="min-w-0">
+              <div className="font-bold text-sm leading-tight">Acebot</div>
+              <div className="text-[10px] text-slate-400 truncate">{user.email}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {installPrompt && (
+              <button onClick={() => void handleInstallApp()} className="bg-emerald-500 text-slate-950 font-semibold px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1">
+                <Download className="w-3.5 h-3.5" /> Install
+              </button>
+            )}
+            <button onClick={() => { setAuthToken(null); setUser(null); }} className="bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1">
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {installPrompt && (
-            <button onClick={() => void handleInstallApp()} className="bg-emerald-500 text-slate-950 font-semibold px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1">
-              <Download className="w-3.5 h-3.5" /> Install
-            </button>
-          )}
-          <button onClick={() => { setAuthToken(null); setUser(null); }} className="bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1">
-            <LogOut className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <nav className="flex items-center justify-around border-t border-slate-800/80 px-1 py-1.5 bg-slate-950/60">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id as Tab)}
+                className={`flex flex-col items-center gap-0.5 px-2.5 py-1 rounded-lg text-[10px] ${active ? 'bg-emerald-500/15 text-emerald-400 font-semibold' : 'text-slate-400'}`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
       <aside className="hidden md:flex w-64 bg-slate-900 border-r border-slate-800 p-4 flex-col shrink-0">
@@ -886,22 +904,6 @@ export default function App() {
           </div>
         </div>
       )}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-slate-900/95 backdrop-blur border-t border-slate-800 flex justify-around py-1.5 px-1">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const active = tab === item.id;
-          return (
-            <button
-              key={item.id}
-              onClick={() => setTab(item.id as Tab)}
-              className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded-lg text-[10px] ${active ? 'text-emerald-400' : 'text-slate-400'}`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
     </div>
   );
 }
