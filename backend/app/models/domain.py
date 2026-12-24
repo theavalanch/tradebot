@@ -236,3 +236,21 @@ class ExecutionCommand(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AccountTradingAuthorization(Base):
+    __tablename__ = "account_trading_authorizations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    mt5_account_id: Mapped[str] = mapped_column(String(36), ForeignKey("mt5_accounts.id", ondelete="CASCADE"), unique=True, index=True, nullable=False)
+    mode: Mapped[str] = mapped_column(String(24), default="ANALYSIS_ONLY", nullable=False)
+    max_lot_size: Mapped[float] = mapped_column(Float, default=0.01, nullable=False)
+    risk_per_trade_pct: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    max_daily_loss_pct: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
+    max_open_positions: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    allowed_instruments_json: Mapped[str] = mapped_column(Text, default='["EURUSD","GBPUSD"]', nullable=False)
+    consent_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
