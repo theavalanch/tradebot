@@ -136,6 +136,12 @@ def sync_mt5(user: User = Depends(get_verified_user), db: Session = Depends(get_
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc:
         raise HTTPException(status_code=404, detail="No MT5 account configured.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        raise HTTPException(status_code=503, detail="This account is managed by the Windows connector. Local snapshot and market-data sync are not yet available through the connector API.")
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -165,6 +171,12 @@ def get_positions(user: User = Depends(get_verified_user), db: Session = Depends
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         return {"open_positions": [], "historical_deals": []}
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        raise HTTPException(status_code=503, detail="Local connector position and history sync is not yet implemented; no cloud MT5 access will be attempted.")
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -183,6 +195,12 @@ def modify_position(
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        raise HTTPException(status_code=503, detail="Position management through the local Windows connector is not yet implemented.")
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -202,6 +220,12 @@ def close_position(
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        raise HTTPException(status_code=503, detail="Position management through the local Windows connector is not yet implemented.")
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)

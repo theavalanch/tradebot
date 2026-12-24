@@ -177,6 +177,12 @@ def analyze_market(
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="Connect your MT5 account to analyze live broker rates.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        raise HTTPException(status_code=503, detail="Local connector market-data streaming is not implemented yet. Account analysis is temporarily unavailable; no cloud-side MT5 connection will be attempted.")
 
     risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
     pw = decrypt_secret(acc.encrypted_password)
