@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: acebot-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        value: https://tradebot-ix86.netlify.app
+      - key: ALLOW_LIVE_MT5_EXECUTION
+        value: "false"
