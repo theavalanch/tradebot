@@ -36,8 +36,8 @@ class RegisterConnectorRequest(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     terminal_connected: bool
-    account_login: str = Field(min_length=1, max_length=64)
-    broker_server: str = Field(min_length=1, max_length=120)
+    account_login: str = Field(default="", max_length=64)
+    broker_server: str = Field(default="", max_length=120)
     balance: float = Field(ge=0)
     equity: float = Field(ge=0)
     margin_free: float = Field(ge=0)
@@ -84,15 +84,17 @@ def heartbeat(req: HeartbeatRequest, authorization: str | None = Header(default=
     account = db.query(MT5Account).filter(MT5Account.id == device.mt5_account_id, MT5Account.user_id == device.user_id).first()
     if not account:
         raise HTTPException(status_code=404, detail="Linked account no longer exists.")
-    if req.account_login != account.login or req.broker_server != account.server:
+    if req.terminal_connected and (not req.account_login or not req.broker_server):
+        raise HTTPException(status_code=422, detail="Connected MT5 terminal must provide its account login and broker server.")
+    if req.terminal_connected and (req.account_login != account.login or req.broker_server != account.server):
         device.status = "ERROR"
         device.last_error = "Connector account identity does not match the linked account."
         db.commit()
         raise HTTPException(status_code=409, detail=device.last_error)
     device.last_heartbeat_at = utcnow()
-    device.status = "ONLINE" if req.terminal_connected else "ERROR"
+    device.status = "ONLINE" if req.terminal_connected else "OFFLINE"
     device.last_error = req.error if not req.terminal_connected else None
-    account.connection_status = "CONNECTED" if req.terminal_connected else "ERROR"
+    account.connection_status = "CONNECTED" if req.terminal_connected else "DISCONNECTED"
     account.balance = req.balance
     account.equity = req.equity
     account.margin_free = req.margin_free
@@ -115,6 +117,17 @@ def pull_commands(authorization: str | None = Header(default=None), db: Session 
     stale = db.query(ExecutionCommand).filter(ExecutionCommand.connector_device_id == device.id, ExecutionCommand.status == "PENDING", ExecutionCommand.expires_at <= now).all()
     for item in stale:
         item.status = "EXPIRED"
+        item.completed_at = now
+    # Never replay a command after a worker lease expires: the broker may have
+    # accepted it before the connector disconnected. Reconciliation is required.
+    abandoned_claims = db.query(ExecutionCommand).filter(
+        ExecutionCommand.connector_device_id == device.id,
+        ExecutionCommand.status == "CLAIMED",
+        ExecutionCommand.claimed_at <= now - timedelta(seconds=60),
+    ).all()
+    for item in abandoned_claims:
+        item.status = "RECONCILIATION_REQUIRED"
+        item.result_json = json.dumps({"message": "Connector lease expired. Broker state must be reconciled before any retry."})
         item.completed_at = now
     permission = db.query(TradingPermission).filter(TradingPermission.user_id == device.user_id).first()
     risk = db.query(RiskSetting).filter(RiskSetting.user_id == device.user_id).first()
