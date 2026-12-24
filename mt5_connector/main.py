@@ -60,7 +60,7 @@ class MT5Terminal:
             raise RuntimeError("MT5 terminal is not connected.")
         if int(account.trade_mode) != int(self.mt5.ACCOUNT_TRADE_MODE_DEMO):
             raise RuntimeError("Acebot connector currently permits demo accounts only.")
-        if command.get("command_type") != "PLACE_APPROVED_ORDER":
+        if command.get("command_type") not in {"PLACE_APPROVED_ORDER", "PLACE_AUTO_ORDER"}:
             raise RuntimeError("Unsupported command type.")
         expires_at = command.get("expires_at")
         if not expires_at:
@@ -73,7 +73,7 @@ class MT5Terminal:
             raise RuntimeError("Command expired before local execution.")
         payload = command.get("payload") or {}
         if payload.get("mode") != "mt5":
-            raise RuntimeError("Only approved MT5 demo commands are accepted.")
+            raise RuntimeError("Only authorized MT5 demo commands are accepted.")
         symbol = str(payload.get("symbol", "")).strip()
         side = str(payload.get("side", "")).lower()
         volume = float(payload.get("volume", 0))

@@ -66,6 +66,8 @@ export default function App() {
   const [mt5Server, setMt5Server] = useState('');
   const [mt5Mode, setMt5Mode] = useState<'demo' | 'live'>('demo');
   const [connectorToken, setConnectorToken] = useState('');
+  const [accountAuthorization, setAccountAuthorization] = useState('ANALYSIS_ONLY');
+  const [authorizationConfirmed, setAuthorizationConfirmed] = useState(false);
 
   // AI analyze & backtest controls
   const [symbol, setSymbol] = useState('EURUSD');
@@ -657,6 +659,23 @@ export default function App() {
               </div>
             )}
             {Boolean(mt5Account?.last_error) && <p className="text-xs text-amber-300 mt-3">Connector status: {String(mt5Account?.last_error)}</p>}
+            {Boolean(mt5Account?.id) && (
+              <div className="mt-5 border-t border-slate-800 pt-4 space-y-3">
+                <h4 className="font-semibold text-sm">Account Trading Authorization</h4>
+                <p className="text-xs text-slate-400">Connecting MT5 does not grant trading permission. Live accounts remain analysis-only until separately certified.</p>
+                <select value={accountAuthorization} onChange={(e) => { setAccountAuthorization(e.target.value); setAuthorizationConfirmed(false); }} className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm">
+                  <option value="ANALYSIS_ONLY">Analysis only — no orders</option>
+                  <option value="MANUAL" disabled={mt5Account?.account_mode !== 'demo'}>Manual — every order needs approval (demo only)</option>
+                  <option value="AUTOMATIC" disabled={mt5Account?.account_mode !== 'demo'}>Automatic — execute within my limits (demo only)</option>
+                </select>
+                {accountAuthorization !== 'ANALYSIS_ONLY' && <label className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" checked={authorizationConfirmed} onChange={(e) => setAuthorizationConfirmed(e.target.checked)} />I explicitly authorize this demo account to trade in the selected mode, subject to these limits.</label>}
+                <button type="button" disabled={busy || (accountAuthorization !== 'ANALYSIS_ONLY' && !authorizationConfirmed)} onClick={() => {
+                  void api.setAccountAuthorization(String(mt5Account?.id), { mode: accountAuthorization, confirm: authorizationConfirmed, max_lot_size: 0.01, risk_per_trade_pct: 0.5, max_daily_loss_pct: 2, max_open_positions: 1, allowed_instruments: ['EURUSD', 'GBPUSD'] })
+                    .then(() => { setAuthorizationConfirmed(false); setNotice('Account authorization updated.'); })
+                    .catch((e) => setError(e instanceof Error ? e.message : 'Could not update account authorization.'));
+                }} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold disabled:opacity-40">Save account authorization</button>
+              </div>
+            )}
           </div>
         )}
 

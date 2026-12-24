@@ -45,7 +45,17 @@ class HeartbeatRequest(BaseModel):
     error: str | None = Field(default=None, max_length=500)
 
 
-class TradingAuthorizationRequest(BaseModel):\n    mode: str = Field(pattern="^(ANALYSIS_ONLY|MANUAL|AUTOMATIC)$")\n    max_lot_size: float = Field(default=0.01, gt=0, le=50)\n    risk_per_trade_pct: float = Field(default=0.5, gt=0, le=5)\n    max_daily_loss_pct: float = Field(default=2.0, gt=0, le=20)\n    max_open_positions: int = Field(default=1, ge=1, le=20)\n    allowed_instruments: list[str] = Field(default_factory=lambda: ["EURUSD", "GBPUSD"], max_length=100)\n    confirm: bool = False\n\n\nclass ExecutionReportRequest(BaseModel):
+class TradingAuthorizationRequest(BaseModel):
+    mode: str = Field(pattern="^(ANALYSIS_ONLY|MANUAL|AUTOMATIC)$")
+    max_lot_size: float = Field(default=0.01, gt=0, le=50)
+    risk_per_trade_pct: float = Field(default=0.5, gt=0, le=5)
+    max_daily_loss_pct: float = Field(default=2.0, gt=0, le=20)
+    max_open_positions: int = Field(default=1, ge=1, le=20)
+    allowed_instruments: list[str] = Field(default_factory=lambda: ["EURUSD", "GBPUSD"], max_length=100)
+    confirm: bool = False
+
+
+class ExecutionReportRequest(BaseModel):
     command_id: str
     outcome: str = Field(pattern="^(EXECUTED|FAILED|REJECTED)$")
     broker_ticket: int | None = None
@@ -194,11 +204,21 @@ def pull_commands(authorization: str | None = Header(default=None), db: Session 
     if not command:
         db.commit()
         return {"commands": [], "trading_paused": False}
+    payload = json.loads(command.payload_json)
+    requested_symbol = str(payload.get("symbol", "")).upper()
+    requested_volume = float(payload.get("volume", 0) or 0)
+    permitted_symbols = {s.upper() for s in json.loads(authorization.allowed_instruments_json)}
+    if requested_symbol not in permitted_symbols or requested_volume <= 0 or requested_volume > authorization.max_lot_size:
+        command.status = "REJECTED"
+        command.result_json = json.dumps({"message": "Order exceeds this account's explicit authorization limits."})
+        command.completed_at = now
+        db.commit()
+        return {"commands": [], "trading_paused": True, "reason": "Queued order exceeded account authorization limits and was rejected."}
     command.connector_device_id = device.id
     command.status = "CLAIMED"
     command.claimed_at = now
     db.commit()
-    return {"commands": [{"command_id": command.id, "command_type": command.command_type, "payload": json.loads(command.payload_json), "expires_at": command.expires_at.isoformat()}], "trading_paused": False}
+    return {"commands": [{"command_id": command.id, "command_type": command.command_type, "payload": payload, "expires_at": command.expires_at.isoformat()}], "trading_paused": False}
 
 
 @router.post("/executions/report")

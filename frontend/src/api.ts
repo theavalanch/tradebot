@@ -71,6 +71,10 @@ export const api = {
     req<{ account: Record<string, unknown>; next_step: string }>('/api/mt5/register-local', { method: 'POST', body: JSON.stringify(payload) }),
   registerConnector: (mt5_account_id: string, name = 'Windows MT5 Connector') =>
     req<{ device_id: string; connector_token: string; warning: string }>('/api/connector/register', { method: 'POST', body: JSON.stringify({ mt5_account_id, name }) }),
+  getAccountAuthorization: (accountId: string) =>
+    req<Record<string, unknown>>('/api/connector/accounts/' + accountId + '/authorization'),
+  setAccountAuthorization: (accountId: string, payload: Record<string, unknown>) =>
+    req<Record<string, unknown>>('/api/connector/accounts/' + accountId + '/authorization', { method: 'PUT', body: JSON.stringify(payload) }),
   disconnectMT5: () => req<{ disconnected: boolean }>('/api/mt5/disconnect', { method: 'POST' }),
   syncMT5: () => req<{ account: Record<string, unknown>; open_positions: Record<string, unknown>[] }>('/api/mt5/sync', { method: 'POST' }),
   positions: () => req<{ open_positions: Record<string, unknown>[]; historical_deals: Record<string, unknown>[] }>('/api/mt5/positions'),
