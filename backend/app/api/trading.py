@@ -366,60 +366,36 @@ def execute_signal(
     if not sig:
         raise HTTPException(status_code=404, detail="Signal not found.")
 
-    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
-    if not acc or acc.connection_status != "CONNECTED":
-        raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    if req.mode in ("mt5", "live"):
+        raise HTTPException(
+            status_code=409,
+            detail="Direct signal execution is disabled. Create a trade proposal and approve it in APPROVAL_MODE; approved demo orders are sent through your Windows connector.",
+        )
 
     side = (req.side or (sig.direction.lower() if sig.direction in ("BUY", "SELL") else "buy")).lower()
-    risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
-    pw = decrypt_secret(acc.encrypted_password)
-    try:
-        worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
-        spec = worker.symbol_spec(sig.symbol)
-    except MT5WorkerUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    live_entry = float(spec["ask"] if side == "buy" else spec["bid"])
-    sl_dist = abs(float(sig.entry_price) - float(sig.stop_loss or live_entry))
-    sl = round(live_entry - sl_dist if side == "buy" else live_entry + sl_dist, int(spec["digits"]))
-    tp = round(live_entry + sl_dist * 2.0 if side == "buy" else live_entry - sl_dist * 2.0, int(spec["digits"]))
-
-    open_trades = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "OPEN").all()
-    feas = evaluate_leverage_and_risk(acc, risk, sig.symbol, side, live_entry, sl, spec["spread_pips"], spec, open_trades, 0.0)
-    if not feas.allowed:
-        raise HTTPException(status_code=400, detail=feas.rejection_reason or "Risk check failed.")
-
-    vol = min(req.volume or feas.volume, float(risk.max_lot_size))
-    ticket = None
-    fill_px = live_entry
-    if req.mode in ("mt5", "live"):
-        if acc.account_mode == "live" and not settings.allow_live_mt5_execution:
-            raise HTTPException(status_code=403, detail="Live MT5 execution is disabled on server configuration.")
-        try:
-            res = worker.place_order(sig.symbol, side, vol, sl, tp)
-            ticket = res["ticket"]
-            fill_px = res["price"]
-        except MT5WorkerUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    tr = Trade(
+    if side not in ("buy", "sell") or sig.stop_loss is None or sig.take_profit is None:
+        raise HTTPException(status_code=422, detail="A paper trade requires a valid direction, stop loss and take profit.")
+    volume = float(req.volume or 0.01)
+    if volume <= 0:
+        raise HTTPException(status_code=422, detail="Paper trade volume must be positive.")
+    trade = Trade(
         user_id=user.id,
-        mt5_account_id=acc.id,
-        ticket=ticket,
+        mt5_account_id=sig.mt5_account_id,
+        ticket=None,
         symbol=sig.symbol,
         side=side,
-        mode=req.mode,
-        volume=vol,
-        entry_price=fill_px,
-        stop_loss=sl,
-        take_profit=tp,
+        mode="paper",
+        volume=volume,
+        entry_price=float(sig.entry_price),
+        stop_loss=float(sig.stop_loss),
+        take_profit=float(sig.take_profit),
         status="OPEN",
     )
-    db.add(tr)
+    db.add(trade)
     db.commit()
-    db.refresh(tr)
-    record_audit(db, "SIGNAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"side": side, "mode": req.mode})
-    return {"trade_id": tr.id, "ticket": ticket, "symbol": sig.symbol, "side": side, "entry_price": fill_px, "sl": sl, "tp": tp}
+    db.refresh(trade)
+    record_audit(db, "SIGNAL_EXECUTED", "trade", user_id=user.id, resource_id=trade.id, details={"side": side, "mode": "paper"})
+    return {"trade_id": trade.id, "ticket": None, "symbol": sig.symbol, "side": side, "entry_price": trade.entry_price, "sl": trade.stop_loss, "tp": trade.take_profit}
 
 
 @router.get("/proposals")
