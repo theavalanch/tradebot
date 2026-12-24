@@ -64,8 +64,8 @@ export default function App() {
   // MT5 connect form (password held in React state only during submission, never persisted)
   const [mt5Login, setMt5Login] = useState('');
   const [mt5Server, setMt5Server] = useState('');
-  const [mt5Password, setMt5Password] = useState('');
   const [mt5Mode, setMt5Mode] = useState<'demo' | 'live'>('demo');
+  const [connectorToken, setConnectorToken] = useState('');
 
   // AI analyze & backtest controls
   const [symbol, setSymbol] = useState('EURUSD');
@@ -198,24 +198,21 @@ export default function App() {
     setBusy(true);
     setError('');
     setNotice('');
+    setConnectorToken('');
     try {
-      const res = await api.connectMT5({
+      const registered = await api.registerLocalMT5({
         label: 'My MT5 Account',
         login: mt5Login,
         server: mt5Server,
-        password: mt5Password,
         account_mode: mt5Mode,
       });
-      setMt5Password(''); // immediately clear secret from memory
-      setMt5Account(res.account);
-      if (String(res.account.connection_status) === 'CONNECTED') {
-        setNotice(`MT5 connected (1:${String(res.account.leverage)} leverage)`);
-      } else {
-        setError(String(res.account.last_error || 'MT5 connection failed.'));
-      }
+      const connector = await api.registerConnector(String(registered.account.id));
+      setMt5Account(registered.account);
+      setConnectorToken(connector.connector_token);
+      setNotice('MT5 account identity registered. Sign in to this account in the local Windows MT5 terminal, then configure the Acebot connector with the one-time token below.');
       await loadDashboard();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'MT5 connection failed.');
+      setError(err instanceof Error ? err.message : 'MT5 local registration failed.');
     } finally {
       setBusy(false);
     }
@@ -640,22 +637,26 @@ export default function App() {
 
         {tab === 'mt5' && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 max-w-xl">
-            <h3 className="font-semibold text-sm mb-1">Connect Personal MetaTrader 5 Account</h3>
-            <p className="text-xs text-slate-400 mb-4">Credentials are encrypted with versioned AES/Fernet keys in the backend vault and never stored in browser storage.</p>
+            <h3 className="font-semibold text-sm mb-1">Register Local MetaTrader 5 Account</h3>
+            <p className="text-xs text-slate-400 mb-4">Your broker password stays inside the MT5 desktop terminal on your Windows computer. Acebot stores only the account identity and connector status.</p>
             <form onSubmit={handleConnectMT5} className="space-y-3 text-sm">
               <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" placeholder="MT5 Login (Account Number)" value={mt5Login} onChange={(e) => setMt5Login(e.target.value)} required />
               <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" placeholder="Broker Server (e.g. Exness-MT5Trial)" value={mt5Server} onChange={(e) => setMt5Server(e.target.value)} required />
-              <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" type="password" placeholder="Trading Password" value={mt5Password} onChange={(e) => setMt5Password(e.target.value)} required />
               <select className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" value={mt5Mode} onChange={(e) => setMt5Mode(e.target.value as 'demo' | 'live')}>
-                <option value="demo">Demo Account (Recommended)</option>
-                <option value="live">Live Account</option>
+                <option value="demo">Demo Account (recommended for testing)</option>
+                <option value="live">Live Account (analysis only until separately certified)</option>
               </select>
-              <div className="flex gap-2">
-                <button disabled={busy} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg text-xs">Verify &amp; Connect MT5</button>
-                <button type="button" onClick={() => void api.syncMT5().then(() => loadDashboard())} className="bg-slate-800 px-4 py-2 rounded-lg text-xs">Sync Account</button>
-              </div>
+              <button disabled={busy} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg text-xs">Register Account &amp; Generate Connector Token</button>
             </form>
-            {Boolean(mt5Account?.last_error) && <p className="text-xs text-amber-300 mt-3">Last Worker Status: {String(mt5Account?.last_error)}</p>}
+            {connectorToken && (
+              <div className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
+                <p className="text-xs font-semibold text-amber-200">One-time connector token — copy it now</p>
+                <code className="mt-2 block break-all text-xs text-slate-200">{connectorToken}</code>
+                <button type="button" onClick={() => void navigator.clipboard.writeText(connectorToken)} className="mt-2 rounded bg-slate-800 px-3 py-1.5 text-xs">Copy token</button>
+                <p className="mt-2 text-xs text-slate-400">Place this token in ACEBOT_CONNECTOR_TOKEN in the Windows connector .env file. Never share it publicly.</p>
+              </div>
+            )}
+            {Boolean(mt5Account?.last_error) && <p className="text-xs text-amber-300 mt-3">Connector status: {String(mt5Account?.last_error)}</p>}
           </div>
         )}
 

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_verified_user
 from app.core.database import get_db
-from app.models.domain import ConnectorDevice, ExecutionCommand, MT5Account, RiskSetting, TradingPermission, User
+from app.models.domain import AccountTradingAuthorization, AuditLog, ConnectorDevice, ExecutionCommand, MT5Account, RiskSetting, TradingPermission, User
 from app.services.redis_bus import realtime_bus
 
 router = APIRouter(prefix="/api/connector", tags=["connector"])
@@ -36,8 +36,8 @@ class RegisterConnectorRequest(BaseModel):
 
 class HeartbeatRequest(BaseModel):
     terminal_connected: bool
-    account_login: str = Field(min_length=1, max_length=64)
-    broker_server: str = Field(min_length=1, max_length=120)
+    account_login: str = Field(default="", max_length=64)
+    broker_server: str = Field(default="", max_length=120)
     balance: float = Field(ge=0)
     equity: float = Field(ge=0)
     margin_free: float = Field(ge=0)
@@ -45,7 +45,7 @@ class HeartbeatRequest(BaseModel):
     error: str | None = Field(default=None, max_length=500)
 
 
-class ExecutionReportRequest(BaseModel):
+class TradingAuthorizationRequest(BaseModel):\n    mode: str = Field(pattern="^(ANALYSIS_ONLY|MANUAL|AUTOMATIC)$")\n    max_lot_size: float = Field(default=0.01, gt=0, le=50)\n    risk_per_trade_pct: float = Field(default=0.5, gt=0, le=5)\n    max_daily_loss_pct: float = Field(default=2.0, gt=0, le=20)\n    max_open_positions: int = Field(default=1, ge=1, le=20)\n    allowed_instruments: list[str] = Field(default_factory=lambda: ["EURUSD", "GBPUSD"], max_length=100)\n    confirm: bool = False\n\n\nclass ExecutionReportRequest(BaseModel):
     command_id: str
     outcome: str = Field(pattern="^(EXECUTED|FAILED|REJECTED)$")
     broker_ticket: int | None = None
@@ -65,7 +65,56 @@ def _device_from_token(authorization: str | None, db: Session) -> ConnectorDevic
     return device
 
 
-@router.post("/register")
+
+
+@router.get("/accounts/{account_id}/authorization")
+def get_account_authorization(account_id: str, user: User = Depends(get_verified_user), db: Session = Depends(get_db)) -> dict:
+    account = db.query(MT5Account).filter(MT5Account.id == account_id, MT5Account.user_id == user.id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="MT5 account not found.")
+    auth = db.query(AccountTradingAuthorization).filter(AccountTradingAuthorization.mt5_account_id == account.id, AccountTradingAuthorization.user_id == user.id).first()
+    if not auth:
+        return {"mt5_account_id": account.id, "mode": "ANALYSIS_ONLY", "authorized": False, "account_mode": account.account_mode}
+    return {
+        "mt5_account_id": account.id, "mode": auth.mode, "authorized": auth.mode != "ANALYSIS_ONLY" and auth.revoked_at is None,
+        "account_mode": account.account_mode, "max_lot_size": auth.max_lot_size,
+        "risk_per_trade_pct": auth.risk_per_trade_pct, "max_daily_loss_pct": auth.max_daily_loss_pct,
+        "max_open_positions": auth.max_open_positions, "allowed_instruments": json.loads(auth.allowed_instruments_json),
+        "consented_at": auth.consented_at.isoformat() if auth.consented_at else None,
+        "revoked_at": auth.revoked_at.isoformat() if auth.revoked_at else None,
+        "live_execution_certified": False,
+    }
+
+
+@router.put("/accounts/{account_id}/authorization")
+def set_account_authorization(account_id: str, req: TradingAuthorizationRequest, user: User = Depends(get_verified_user), db: Session = Depends(get_db)) -> dict:
+    account = db.query(MT5Account).filter(MT5Account.id == account_id, MT5Account.user_id == user.id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="MT5 account not found.")
+    if req.mode != "ANALYSIS_ONLY" and not req.confirm:
+        raise HTTPException(status_code=400, detail="Explicit confirmation is required to grant trading permission.")
+    if req.mode == "AUTOMATIC" and account.account_mode != "demo":
+        raise HTTPException(status_code=403, detail="Automatic live trading is not certified yet. Live accounts remain analysis-only.")
+    if req.mode == "MANUAL" and account.account_mode != "demo":
+        raise HTTPException(status_code=403, detail="Manual live execution is not certified yet. Live accounts remain analysis-only.")
+    auth = db.query(AccountTradingAuthorization).filter(AccountTradingAuthorization.mt5_account_id == account.id, AccountTradingAuthorization.user_id == user.id).first()
+    if not auth:
+        auth = AccountTradingAuthorization(user_id=user.id, mt5_account_id=account.id)
+        db.add(auth)
+    auth.mode = req.mode
+    auth.max_lot_size = req.max_lot_size
+    auth.risk_per_trade_pct = req.risk_per_trade_pct
+    auth.max_daily_loss_pct = req.max_daily_loss_pct
+    auth.max_open_positions = req.max_open_positions
+    auth.allowed_instruments_json = json.dumps(sorted({s.strip().upper() for s in req.allowed_instruments if s.strip()}))
+    auth.consented_at = utcnow() if req.mode != "ANALYSIS_ONLY" else None
+    auth.revoked_at = utcnow() if req.mode == "ANALYSIS_ONLY" else None
+    auth.consent_version = 1
+    audit = AuditLog(user_id=user.id, actor_id=user.id, action="ACCOUNT_TRADING_AUTHORIZATION_UPDATED", resource_type="mt5_account", resource_id=account.id, details_json=json.dumps({"mode": req.mode, "account_mode": account.account_mode}))
+    db.add(audit)
+    db.commit()
+    return get_account_authorization(account_id=account_id, user=user, db=db)
+\n\n@router.post("/register")
 def register_connector(req: RegisterConnectorRequest, user: User = Depends(get_verified_user), db: Session = Depends(get_db)) -> dict:
     account = db.query(MT5Account).filter(MT5Account.id == req.mt5_account_id, MT5Account.user_id == user.id).first()
     if not account:
@@ -84,15 +133,17 @@ def heartbeat(req: HeartbeatRequest, authorization: str | None = Header(default=
     account = db.query(MT5Account).filter(MT5Account.id == device.mt5_account_id, MT5Account.user_id == device.user_id).first()
     if not account:
         raise HTTPException(status_code=404, detail="Linked account no longer exists.")
-    if req.account_login != account.login or req.broker_server != account.server:
+    if req.terminal_connected and (not req.account_login or not req.broker_server):
+        raise HTTPException(status_code=422, detail="Connected MT5 terminal must provide its account login and broker server.")
+    if req.terminal_connected and (req.account_login != account.login or req.broker_server != account.server):
         device.status = "ERROR"
         device.last_error = "Connector account identity does not match the linked account."
         db.commit()
         raise HTTPException(status_code=409, detail=device.last_error)
     device.last_heartbeat_at = utcnow()
-    device.status = "ONLINE" if req.terminal_connected else "ERROR"
+    device.status = "ONLINE" if req.terminal_connected else "OFFLINE"
     device.last_error = req.error if not req.terminal_connected else None
-    account.connection_status = "CONNECTED" if req.terminal_connected else "ERROR"
+    account.connection_status = "CONNECTED" if req.terminal_connected else "DISCONNECTED"
     account.balance = req.balance
     account.equity = req.equity
     account.margin_free = req.margin_free
@@ -116,12 +167,29 @@ def pull_commands(authorization: str | None = Header(default=None), db: Session 
     for item in stale:
         item.status = "EXPIRED"
         item.completed_at = now
+    # Never replay a command after a worker lease expires: the broker may have
+    # accepted it before the connector disconnected. Reconciliation is required.
+    abandoned_claims = db.query(ExecutionCommand).filter(
+        ExecutionCommand.connector_device_id == device.id,
+        ExecutionCommand.status == "CLAIMED",
+        ExecutionCommand.claimed_at <= now - timedelta(seconds=60),
+    ).all()
+    for item in abandoned_claims:
+        item.status = "RECONCILIATION_REQUIRED"
+        item.result_json = json.dumps({"message": "Connector lease expired. Broker state must be reconciled before any retry."})
+        item.completed_at = now
     permission = db.query(TradingPermission).filter(TradingPermission.user_id == device.user_id).first()
     risk = db.query(RiskSetting).filter(RiskSetting.user_id == device.user_id).first()
-    if not permission or permission.mode in {"DISCONNECTED", "PAUSE_TRADING", "VIEW_ONLY", "SIGNAL_MODE"} or (risk and risk.emergency_stop):
+    account = db.query(MT5Account).filter(MT5Account.id == device.mt5_account_id, MT5Account.user_id == device.user_id).first()
+    authorization = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.user_id == device.user_id,
+        AccountTradingAuthorization.mt5_account_id == device.mt5_account_id,
+    ).first()
+    # Account-level consent is mandatory. Connecting a terminal never grants trade permission.
+    if not account or account.account_mode != "demo" or not authorization or authorization.mode == "ANALYSIS_ONLY" or authorization.revoked_at is not None or not permission or (risk and risk.emergency_stop):
         db.commit()
-        return {"commands": [], "trading_paused": True, "reason": "Trading permission or emergency-stop settings currently block execution."}
-    allowed_types = {"PLACE_APPROVED_ORDER"} if permission.mode == "APPROVAL_MODE" else {"PLACE_AUTO_ORDER"} if permission.mode == "AUTO_TRADE" else set()
+        return {"commands": [], "trading_paused": True, "reason": "This account has no valid demo trading authorization or is blocked by safety settings."}
+    allowed_types = {"PLACE_APPROVED_ORDER"} if authorization.mode == "MANUAL" else {"PLACE_AUTO_ORDER"} if authorization.mode == "AUTOMATIC" else set()
     command = db.query(ExecutionCommand).filter(ExecutionCommand.user_id == device.user_id, ExecutionCommand.mt5_account_id == device.mt5_account_id, ExecutionCommand.status == "PENDING", ExecutionCommand.command_type.in_(allowed_types), ExecutionCommand.expires_at > now).order_by(ExecutionCommand.created_at.asc()).with_for_update(skip_locked=True).first()
     if not command:
         db.commit()
@@ -139,8 +207,52 @@ def report_execution(req: ExecutionReportRequest, authorization: str | None = He
     command = db.query(ExecutionCommand).filter(ExecutionCommand.id == req.command_id, ExecutionCommand.connector_device_id == device.id, ExecutionCommand.user_id == device.user_id).first()
     if not command:
         raise HTTPException(status_code=404, detail="Execution command not found for this connector.")
-    if command.status in {"EXECUTED", "FAILED", "REJECTED", "EXPIRED", "CANCELLED"}:
+    if command.status in {"EXECUTED", "FAILED", "REJECTED", "EXPIRED", "CANCELLED", "RECONCILIATION_REQUIRED"}:
         return {"accepted": True, "status": command.status, "duplicate_report": True}
+    if command.status != "CLAIMED":
+        raise HTTPException(status_code=409, detail=f"Command is not claimed (status={command.status}).")
+    payload = json.loads(command.payload_json)
+    if req.outcome == "EXECUTED":
+        if not req.broker_ticket:
+            raise HTTPException(status_code=422, detail="An executed order report must include its broker ticket.")
+        if payload.get("mode") != "mt5" or not payload.get("proposal_id"):
+            raise HTTPException(status_code=422, detail="Unsupported execution payload.")
+        proposal = db.query(TradeProposal).filter(
+            TradeProposal.id == payload["proposal_id"],
+            TradeProposal.user_id == device.user_id,
+            TradeProposal.mt5_account_id == device.mt5_account_id,
+        ).with_for_update().first()
+        if not proposal:
+            raise HTTPException(status_code=404, detail="Linked trade proposal not found.")
+        existing = db.query(Trade).filter(Trade.proposal_id == proposal.id).first()
+        if not existing:
+            result = req.broker_result or {}
+            fill_price = float(result.get("price") or proposal.entry_price)
+            trade = Trade(
+                user_id=device.user_id,
+                mt5_account_id=device.mt5_account_id,
+                proposal_id=proposal.id,
+                ticket=req.broker_ticket,
+                symbol=proposal.symbol,
+                side=proposal.side,
+                mode="mt5",
+                volume=proposal.volume,
+                entry_price=fill_price,
+                stop_loss=proposal.stop_loss,
+                take_profit=proposal.take_profit,
+                status="OPEN",
+            )
+            db.add(trade)
+        proposal.status = "EXECUTED"
+        proposal.rejection_reason = None
+    elif payload.get("proposal_id"):
+        proposal = db.query(TradeProposal).filter(
+            TradeProposal.id == payload["proposal_id"],
+            TradeProposal.user_id == device.user_id,
+        ).first()
+        if proposal and proposal.status == "QUEUED":
+            proposal.status = "FAILED"
+            proposal.rejection_reason = req.message or "Connector could not execute the order."
     command.status = req.outcome
     command.result_json = json.dumps({"broker_ticket": req.broker_ticket, "message": req.message, "broker_result": req.broker_result})
     command.completed_at = utcnow()

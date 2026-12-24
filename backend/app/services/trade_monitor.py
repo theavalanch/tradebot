@@ -80,6 +80,14 @@ class TradeMonitorService:
         acc = db.query(MT5Account).filter(MT5Account.user_id == user_id, MT5Account.connection_status == "CONNECTED").first()
         if not acc:
             return []
+        # Connector-managed accounts are monitored by the local Windows agent;
+        # this cloud process must never instantiate the Windows MT5 integration.
+        local_connector = db.query(ConnectorDevice.id).filter(
+            ConnectorDevice.user_id == user_id,
+            ConnectorDevice.mt5_account_id == acc.id,
+        ).first()
+        if local_connector:
+            return []
 
         if trades is None:
             trades = (

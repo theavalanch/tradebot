@@ -23,6 +23,8 @@ def enqueue_execution_command(
         ConnectorDevice.user_id == user_id,
         ConnectorDevice.mt5_account_id == mt5_account_id,
         ConnectorDevice.status == "ONLINE",
+        ConnectorDevice.last_heartbeat_at.isnot(None),
+        ConnectorDevice.last_heartbeat_at >= datetime.now(timezone.utc) - timedelta(seconds=60),
     ).order_by(ConnectorDevice.last_heartbeat_at.desc()).first()
     if not device:
         raise ValueError("No online Acebot connector is available for this MT5 account.")
