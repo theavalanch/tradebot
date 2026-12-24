@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import enforce_rate_limit, get_verified_user
 from app.core.database import get_db
 from app.core.security import decrypt_secret, encrypt_secret
-from app.models.domain import MT5Account, TradingPermission, User
+from app.models.domain import ConnectorDevice, MT5Account, TradingPermission, User
 from app.services.audit import record_audit
 from app.services.mt5_worker import MT5WorkerClient, MT5WorkerUnavailable
 from app.services.redis_bus import realtime_bus
@@ -67,55 +67,11 @@ def get_my_mt5_account(user: User = Depends(get_verified_user), db: Session = De
 
 
 @router.post("/connect")
-def connect_mt5(
-    req: ConnectMT5Request,
-    request: Request,
-    user: User = Depends(get_verified_user),
-    db: Session = Depends(get_db),
-) -> dict:
-    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
-    enc_pw = encrypt_secret(req.password)
-    if acc is None:
-        acc = MT5Account(
-            user_id=user.id,
-            label=req.label.strip(),
-            login=req.login.strip(),
-            server=req.server.strip(),
-            encrypted_password=enc_pw,
-            account_mode=req.account_mode,
-        )
-        db.add(acc)
-        db.flush()
-    else:
-        acc.label = req.label.strip()
-        acc.login = req.login.strip()
-        acc.server = req.server.strip()
-        acc.encrypted_password = enc_pw
-        acc.account_mode = req.account_mode
-
-    try:
-        worker = MT5WorkerClient(acc.id, acc.login, acc.server, req.password)
-        snap = worker.verify_and_snapshot()
-        acc.connection_status = "CONNECTED" if snap["connected"] else "ERROR"
-        acc.account_mode = snap["account_mode"]
-        acc.currency = snap["currency"]
-        acc.leverage = snap["leverage"]
-        acc.balance = snap["balance"]
-        acc.equity = snap["equity"]
-        acc.margin_used = snap["margin_used"]
-        acc.margin_free = snap["margin_free"]
-        acc.last_heartbeat_at = datetime.now(timezone.utc)
-        acc.last_error = None
-    except MT5WorkerUnavailable as exc:
-        acc.connection_status = "ERROR"
-        acc.last_error = str(exc)
-
-    db.commit()
-    db.refresh(acc)
-    ip = request.client.host if request.client else None
-    record_audit(db, "MT5_CONNECT_ATTEMPT", "mt5_account", user_id=user.id, resource_id=acc.id, ip_address=ip, details={"status": acc.connection_status})
-    realtime_bus.publish_sync(user.id, "mt5_status", _serialize_account(acc))
-    return {"account": _serialize_account(acc)}
+def connect_mt5_legacy() -> dict:
+    raise HTTPException(
+        status_code=410,
+        detail="Cloud-side MT5 password connection has been retired. Use /api/mt5/register-local and the Windows Acebot connector. Keep your broker password inside MT5.",
+    )
 
 
 @router.post("/register-local")
