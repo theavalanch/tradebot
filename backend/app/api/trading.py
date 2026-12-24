@@ -266,43 +266,56 @@ def analyze_market(
             db.flush()
             proposal_created = prop.id
         elif mode == "AUTO_TRADE":
-            can_execute_mt5 = (acc.account_mode == "demo") or (
-                acc.account_mode == "live" and settings.allow_live_mt5_execution
-            )
-            exec_mode = "mt5" if can_execute_mt5 else "paper"
-            ticket = None
-            fill_px = sig_data["entry_price"]
-            if can_execute_mt5:
+            # Automatic mode still passes through the same durable queue and
+            # local terminal validation as manual approval. Live accounts are
+            # deliberately excluded until the separate live certification gate.
+            if acc.account_mode != "demo":
+                rejection_reason = "Automatic MT5 execution is currently demo-account only. Live-account analysis remains separate."
+                sig_row.rejection_reason = rejection_reason
+            else:
+                prop = TradeProposal(
+                    user_id=user.id,
+                    mt5_account_id=acc.id,
+                    signal_id=sig_row.id,
+                    symbol=sig_data["symbol"],
+                    side=sig_data["direction"].lower(),
+                    volume=feasibility.volume,
+                    entry_price=sig_data["entry_price"],
+                    stop_loss=sig_data["stop_loss"],
+                    take_profit=sig_data["take_profit"],
+                    rr_ratio=sig_data["rr_ratio"] or 2.0,
+                    calibrated_probability=sig_data["calibrated_probability"],
+                    margin_required=feasibility.margin_required,
+                    estimated_risk_amount=feasibility.estimated_risk_amount,
+                    expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+                )
+                db.add(prop)
+                db.flush()
                 try:
-                    res = worker.place_order(
-                        sig_data["symbol"],
-                        sig_data["direction"].lower(),
-                        feasibility.volume,
-                        sig_data["stop_loss"],
-                        sig_data["take_profit"],
+                    command = enqueue_execution_command(
+                        db,
+                        user_id=user.id,
+                        mt5_account_id=acc.id,
+                        command_type="PLACE_AUTO_ORDER",
+                        payload={
+                            "proposal_id": prop.id,
+                            "symbol": prop.symbol,
+                            "side": prop.side,
+                            "volume": float(prop.volume),
+                            "stop_loss": float(prop.stop_loss),
+                            "take_profit": float(prop.take_profit),
+                            "mode": "mt5",
+                        },
+                        ttl_seconds=60,
                     )
-                    ticket = res["ticket"]
-                    fill_px = res["price"]
-                except MT5WorkerUnavailable as exc:
+                    prop.status = "QUEUED"
+                    proposal_created = prop.id
+                    realtime_bus.publish_sync(user.id, "execution_queued", {"command_id": command.id, "proposal_id": prop.id, "mode": "AUTO_TRADE"})
+                except ValueError as exc:
+                    prop.status = "PENDING"
+                    prop.rejection_reason = str(exc)
                     sig_row.rejection_reason = str(exc)
-                    db.commit()
-                    raise HTTPException(status_code=503, detail=str(exc)) from exc
-            tr = Trade(
-                user_id=user.id,
-                mt5_account_id=acc.id,
-                ticket=ticket,
-                symbol=sig_data["symbol"],
-                side=sig_data["direction"].lower(),
-                mode=exec_mode,
-                volume=feasibility.volume,
-                entry_price=fill_px,
-                stop_loss=sig_data["stop_loss"],
-                take_profit=sig_data["take_profit"],
-                status="OPEN",
-            )
-            db.add(tr)
-            db.flush()
-            trade_executed = tr.id
+                    rejection_reason = str(exc)
 
     db.commit()
     realtime_bus.publish_sync(user.id, "ai_signal", {"symbol": sig_data["symbol"], "direction": sig_data["direction"], "proposal_id": proposal_created})
