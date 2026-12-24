@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin, auth, mt5_accounts, trading
+from app.api import admin, auth, connector, mt5_accounts, trading
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.security import decode_access_token, hash_password
@@ -48,7 +48,7 @@ async def lifespan(_app: FastAPI):
         await trade_monitor.stop()
 
 
-app = FastAPI(title="Acebot AI Trading SaaS", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Acebot Trading Platform", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -59,13 +59,14 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(mt5_accounts.router)
+app.include_router(connector.router)
 app.include_router(trading.router)
 app.include_router(admin.router)
 
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True, "service": "acebot-ai-saas"}
+    return {"ok": True, "service": "acebot-trading-platform"}
 
 
 @app.websocket("/ws/{token}")

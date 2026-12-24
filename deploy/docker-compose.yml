@@ -2,13 +2,13 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: northstar
+      POSTGRES_USER: acebot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres}
-      POSTGRES_DB: northstar_saas
+      POSTGRES_DB: acebot_saas
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U northstar -d northstar_saas"]
+      test: ["CMD-SHELL", "pg_isready -U acebot -d acebot_saas"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -27,7 +27,7 @@ services:
     env_file:
       - ../backend/.env
     environment:
-      DATABASE_URL: postgresql+psycopg2://northstar:${POSTGRES_PASSWORD:-change_me_postgres}@postgres:5432/northstar_saas
+      DATABASE_URL: postgresql+psycopg2://acebot:${POSTGRES_PASSWORD:-change_me_postgres}@postgres:5432/acebot_saas
       REDIS_URL: redis://redis:6379/0
     depends_on:
       postgres:

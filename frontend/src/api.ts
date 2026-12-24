@@ -10,12 +10,12 @@ export function setApiBase(url: string) {
   else localStorage.removeItem('acebot_api_base');
 }
 
-let authToken: string | null = sessionStorage.getItem('northstar_jwt');
+let authToken: string | null = sessionStorage.getItem('acebot_jwt');
 
 export function setAuthToken(token: string | null) {
   authToken = token;
-  if (token) sessionStorage.setItem('northstar_jwt', token);
-  else sessionStorage.removeItem('northstar_jwt');
+  if (token) sessionStorage.setItem('acebot_jwt', token);
+  else sessionStorage.removeItem('acebot_jwt');
 }
 
 export function getAuthToken(): string | null {

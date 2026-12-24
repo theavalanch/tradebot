@@ -31,6 +31,13 @@ class ModifyPositionRequest(BaseModel):
     take_profit: float | None = Field(default=None, gt=0)
 
 
+class RegisterLocalMT5Request(BaseModel):
+    label: str = Field(default="Primary MT5", max_length=80)
+    login: str = Field(min_length=3, max_length=64)
+    server: str = Field(min_length=2, max_length=120)
+    account_mode: str = Field(default="demo", pattern="^(demo|live)$")
+
+
 def _serialize_account(acc: MT5Account) -> dict:
     return {
         "id": acc.id,
@@ -109,6 +116,42 @@ def connect_mt5(
     record_audit(db, "MT5_CONNECT_ATTEMPT", "mt5_account", user_id=user.id, resource_id=acc.id, ip_address=ip, details={"status": acc.connection_status})
     realtime_bus.publish_sync(user.id, "mt5_status", _serialize_account(acc))
     return {"account": _serialize_account(acc)}
+
+
+@router.post("/register-local")
+def register_local_mt5(
+    req: RegisterLocalMT5Request,
+    request: Request,
+    user: User = Depends(get_verified_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Register account identity only; broker credentials stay in the user's local MT5 terminal."""
+    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
+    local_marker = encrypt_secret("MANAGED_BY_LOCAL_ACEBOT_CONNECTOR")
+    if acc is None:
+        acc = MT5Account(
+            user_id=user.id,
+            label=req.label.strip(),
+            login=req.login.strip(),
+            server=req.server.strip(),
+            encrypted_password=local_marker,
+            account_mode=req.account_mode,
+            connection_status="DISCONNECTED",
+        )
+        db.add(acc)
+    else:
+        acc.label = req.label.strip()
+        acc.login = req.login.strip()
+        acc.server = req.server.strip()
+        acc.encrypted_password = local_marker
+        acc.account_mode = req.account_mode
+        acc.connection_status = "DISCONNECTED"
+        acc.last_error = "Waiting for the local Acebot connector."
+    db.commit()
+    db.refresh(acc)
+    ip = request.client.host if request.client else None
+    record_audit(db, "MT5_LOCAL_ACCOUNT_REGISTERED", "mt5_account", user_id=user.id, resource_id=acc.id, ip_address=ip)
+    return {"account": _serialize_account(acc), "next_step": "Register a Windows connector for this account and sign in to MT5 locally."}
 
 
 @router.post("/disconnect")

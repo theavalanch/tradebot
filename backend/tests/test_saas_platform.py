@@ -126,7 +126,7 @@ def test_multi_tenant_isolation_and_admin_rbac() -> None:
     # Create admin and verify admin cannot see plaintext password
     db = SessionLocal()
     try:
-        adm = User(email="admin@northstar.ai", full_name="Admin", password_hash=hash_password("AdminPass123!"), role="admin", is_verified=True)
+        adm = User(email="admin@acebot.ai", full_name="Admin", password_hash=hash_password("AdminPass123!"), role="admin", is_verified=True)
         db.add(adm)
         db.flush()
         db.add(TradingPermission(user_id=adm.id, mode="VIEW_ONLY"))
@@ -135,7 +135,7 @@ def test_multi_tenant_isolation_and_admin_rbac() -> None:
     finally:
         db.close()
 
-    adm_tok = client.post("/api/auth/login", json={"email": "admin@northstar.ai", "password": "AdminPass123!"}).json()["access_token"]
+    adm_tok = client.post("/api/auth/login", json={"email": "admin@acebot.ai", "password": "AdminPass123!"}).json()["access_token"]
     users_res = client.get("/api/admin/users", headers={"Authorization": f"Bearer {adm_tok}"})
     assert users_res.status_code == 200
     assert "PlaintextSecretPassword" not in users_res.text

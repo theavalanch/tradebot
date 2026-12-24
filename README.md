@@ -1,35 +1,44 @@
-# Northstar AI — Multi-User MT5 Trading SaaS Platform
+# Acebot — Multi-User MT5 Trading Platform
 
-A full-stack, multi-tenant AI trading SaaS platform built with **React + TypeScript + Tailwind CSS**, **FastAPI + WebSockets**, **PostgreSQL + Alembic**, **Redis**, **XGBoost + Scikit-learn**, and **MetaTrader 5** Windows VPS execution workers.
+Acebot is a multi-user trading platform with a React frontend, FastAPI backend, PostgreSQL persistence, AI analysis and MetaTrader 5 integration.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system diagram, database schema, leverage-aligned margin math, and 14-stage roadmap.
+## Hybrid trading direction
 
-## Local Installation & Running
+Acebot is designed to support both user-approved manual execution and risk-gated automatic trading. Both modes will use one durable execution pipeline and a Windows connector running beside the user's MT5 desktop terminal.
 
-### 1. Backend
+## First implementation milestone in this branch
+
+- Added connector-device registration with one-time generated token storage (only the SHA-256 token hash is stored).
+- Added connector heartbeat and MT5 account identity verification.
+- Added durable execution-command and connector-device database models plus Alembic migration `002_connector_execution`.
+- Added authenticated connector command polling, command expiry, execution-result reporting and user-facing connector status.
+- Added an execution-queue service helper that only enqueues for an online connector.
+- Added a Windows connector bootstrap that reports MT5 terminal/account health.
+- Kept live order execution deliberately disabled in the connector. The order adapter, complete legacy-route refactor, UI controls, background offline-alert scheduler and full integration tests are not yet complete.
+
+## Local development
+
+Backend:
+
 ```bash
 cd backend
-cp .env.example .env
-../.venv/Scripts/python.exe -m pip install -r requirements.txt
-../.venv/Scripts/python.exe -m alembic upgrade head
-../.venv/Scripts/python.exe -m uvicorn app.main:app --reload --env-file .env
+python -m venv .venv
+# Activate the environment, then:
+pip install -r requirements.txt
+alembic upgrade head
+uvicorn app.main:app --reload
 ```
-API docs are available at `http://127.0.0.1:8000/docs`.
 
-### 2. Frontend
+Frontend:
+
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-## Production Cloud Deployment
-1. **Control Plane + DB + Redis**: Run `docker compose -f deploy/docker-compose.yml up -d` behind an HTTPS reverse proxy (Caddy/Nginx/Cloudflare).
-2. **Windows VPS MT5 Execution Node**: Run the FastAPI/MT5 worker on a Windows Server VPS where 64-bit MetaTrader 5 (`terminal64.exe`) is installed. Each connected account uses isolated `/portable` terminal directories (`MT5_INSTANCES_DIR/<account_id>/terminal64.exe`).
-3. **Secret Rotation**: Generate a new Fernet key and prepend it to `FERNET_KEYS=new_key,old_key` in `.env` so `MultiFernet` transparently decrypts existing credentials and rotates them on re-save.
+Windows connector setup is documented in `mt5_connector/README.md`.
 
-## Running Tests
-```bash
-cd backend
-../.venv/Scripts/python.exe -m pytest tests -v
-```
+## Safety and deployment
+
+Live execution must remain disabled until the connector order adapter has passed MT5 demo-account tests, duplicate-command tests, disconnect/reconnect tests, broker-result reconciliation and risk-limit tests. The cloud backend must not be treated as an MT5 terminal host. Each user needs an online Windows computer running MT5 and the connector for active execution without a central VPS.

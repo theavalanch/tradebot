@@ -11,7 +11,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    database_url: str = f"sqlite:///{(DATA_DIR / 'northstar_saas.db').as_posix()}"
+    database_url: str = f"sqlite:///{(DATA_DIR / 'acebot_saas.db').as_posix()}"
     redis_url: str = ""
 
     jwt_secret_key: str = "dev-insecure-secret-change-in-production-32chars"
@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     proposal_ttl_minutes: int = 15
     engine_scan_interval_seconds: int = 120
 
-    admin_email: str = "admin@northstar.ai"
+    admin_email: str = "admin@acebot.ai"
     admin_password: str = ""
 
     @property
