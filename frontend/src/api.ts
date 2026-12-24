@@ -75,9 +75,21 @@ export const api = {
     req<Record<string, unknown>>('/api/connector/accounts/' + accountId + '/authorization'),
   setAccountAuthorization: (accountId: string, payload: Record<string, unknown>) =>
     req<Record<string, unknown>>('/api/connector/accounts/' + accountId + '/authorization', { method: 'PUT', body: JSON.stringify(payload) }),
+  revokeAccountAuthorization: (accountId: string) =>
+    req<Record<string, unknown>>('/api/connector/accounts/' + accountId + '/revoke', { method: 'POST' }),
+  connectorStatus: () =>
+    req<{ connected: boolean; status: string; last_heartbeat_at: string | null; alert: string | null }>('/api/connector/status'),
+  connectorCommands: () =>
+    req<{ commands: Record<string, unknown>[] }>('/api/connector/commands'),
   disconnectMT5: () => req<{ disconnected: boolean }>('/api/mt5/disconnect', { method: 'POST' }),
   syncMT5: () => req<{ account: Record<string, unknown>; open_positions: Record<string, unknown>[] }>('/api/mt5/sync', { method: 'POST' }),
   positions: () => req<{ open_positions: Record<string, unknown>[]; historical_deals: Record<string, unknown>[] }>('/api/mt5/positions'),
+  modifyPosition: (ticket: number, stop_loss: number | null, take_profit: number | null) =>
+    req<Record<string, unknown>>(`/api/mt5/positions/${ticket}/modify`, { method: 'POST', body: JSON.stringify({ stop_loss, take_profit }) }),
+  closePosition: (ticket: number) =>
+    req<Record<string, unknown>>(`/api/mt5/positions/${ticket}/close`, { method: 'POST' }),
+  breakevenPosition: (ticket: number) =>
+    req<Record<string, unknown>>(`/api/mt5/positions/${ticket}/breakeven`, { method: 'POST' }),
   monitorNow: () => req<{ actions: Record<string, unknown>[] }>('/api/mt5/monitor', { method: 'POST' }),
 
   getPermissions: () => req<{ mode: string; available_modes: string[] }>('/api/permissions'),
