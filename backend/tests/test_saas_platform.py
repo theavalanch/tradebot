@@ -105,15 +105,21 @@ def test_multi_tenant_isolation_and_admin_rbac() -> None:
     tok_a, uid_a = _register_and_login(client, "alice@example.com")
     tok_b, _ = _register_and_login(client, "bob@example.com")
 
-    # Alice connects MT5 (will record ERROR since no local MT5 terminal in test, but persists encrypted record)
-    res_conn = client.post(
+    # Alice registers local MT5 identity (legacy /api/mt5/connect is deprecated with 410)
+    res_legacy = client.post(
         "/api/mt5/connect",
         headers={"Authorization": f"Bearer {tok_a}"},
         json={"label": "Alice Demo", "login": "123456", "server": "Demo-Server", "password": "PlaintextSecretPassword", "account_mode": "demo"},
     )
+    assert res_legacy.status_code == 410
+
+    res_conn = client.post(
+        "/api/mt5/register-local",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"label": "Alice Demo", "login": "123456", "server": "Demo-Server", "account_mode": "demo"},
+    )
     assert res_conn.status_code == 200
     assert "encrypted_password" not in str(res_conn.json())
-    assert "PlaintextSecretPassword" not in str(res_conn.json())
 
     # Bob must NOT see Alice's MT5 account
     bob_acc = client.get("/api/mt5/account", headers={"Authorization": f"Bearer {tok_b}"})

@@ -12,12 +12,15 @@ from app.api.deps import enforce_rate_limit, get_verified_user
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import decrypt_secret
-from app.engine.ai_engine import ALL_SUPPORTED_INSTRUMENTS, generate_multi_asset_signal
+from app.engine.ai_engine import ALL_SUPPORTED_INSTRUMENTS, deep_scan_all_pairs, generate_multi_asset_signal
 from app.engine.backtester import run_advanced_backtest
 from app.engine.risk_engine import evaluate_leverage_and_risk
 from app.models.domain import (
+    AccountTradingAuthorization,
     AISignal,
     BacktestRun,
+    ConnectorDevice,
+    ConnectorTelemetry,
     MT5Account,
     RiskSetting,
     Trade,
@@ -28,6 +31,7 @@ from app.models.domain import (
 from app.services.audit import record_audit
 from app.services.mt5_worker import MT5WorkerClient, MT5WorkerUnavailable
 from app.services.redis_bus import realtime_bus
+from app.services.execution_queue import enqueue_execution_command
 
 router = APIRouter(prefix="/api", tags=["trading"], dependencies=[Depends(enforce_rate_limit)])
 
@@ -48,6 +52,8 @@ class UpdateRiskRequest(BaseModel):
     max_spread_pips: float = Field(gt=0.0, le=50.0)
     allowed_sessions: list[str]
     allowed_instruments: list[str]
+    trading_hours_start: int = Field(default=0, ge=0, le=23)
+    trading_hours_end: int = Field(default=23, ge=0, le=23)
     emergency_stop: bool
 
 
@@ -133,6 +139,8 @@ def get_risk(user: User = Depends(get_verified_user), db: Session = Depends(get_
         "max_spread_pips": r.max_spread_pips,
         "allowed_sessions": json.loads(r.allowed_sessions_json),
         "allowed_instruments": json.loads(r.allowed_instruments_json),
+        "trading_hours_start": getattr(r, "trading_hours_start", 0),
+        "trading_hours_end": getattr(r, "trading_hours_end", 23),
         "emergency_stop": r.emergency_stop,
     }
 
@@ -156,10 +164,154 @@ def update_risk(
     r.max_spread_pips = req.max_spread_pips
     r.allowed_sessions_json = json.dumps(req.allowed_sessions)
     r.allowed_instruments_json = json.dumps([s.upper() for s in req.allowed_instruments])
+    r.trading_hours_start = req.trading_hours_start
+    r.trading_hours_end = req.trading_hours_end
     r.emergency_stop = req.emergency_stop
     db.commit()
     record_audit(db, "RISK_UPDATED", "risk_settings", user_id=user.id, details={"emergency_stop": req.emergency_stop})
     return get_risk(user=user, db=db)
+
+
+class ScanAllRequest(BaseModel):
+    timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"] = "H1"
+
+
+@router.post("/ai/scan-all")
+def scan_all_pairs(
+    req: ScanAllRequest,
+    user: User = Depends(get_verified_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    perm = db.query(TradingPermission).filter(TradingPermission.user_id == user.id).first()
+    mode = perm.mode if perm else "APPROVAL_MODE"
+    if mode == "DISCONNECTED":
+        raise HTTPException(status_code=403, detail="Account is DISCONNECTED. Reconnect and update permissions first.")
+
+    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
+    if not acc or acc.connection_status != "CONNECTED":
+        raise HTTPException(status_code=400, detail="Connect your MT5 account to run deep multi-pair analysis.")
+
+    auth = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.mt5_account_id == acc.id,
+        AccountTradingAuthorization.user_id == user.id,
+    ).first()
+    auth_mode = auth.mode if (auth and auth.revoked_at is None) else "ANALYSIS_ONLY"
+    risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
+
+    tel = db.query(ConnectorTelemetry).filter(
+        ConnectorTelemetry.mt5_account_id == acc.id,
+        ConnectorTelemetry.user_id == user.id,
+    ).first()
+    market_data = json.loads(tel.market_data_json) if tel else {}
+    if not market_data:
+        raise HTTPException(status_code=503, detail="Waiting for multi-pair market data from your Windows MT5 connector heartbeat.")
+
+    open_trades = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "OPEN").all()
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_closed = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "CLOSED", Trade.closed_at >= today_start).all()
+    daily_pnl = sum(t.pnl for t in today_closed)
+
+    ranked = deep_scan_all_pairs(market_data, primary_tf=req.timeframe)
+    out_results: list[dict] = []
+    for sig_data in ranked:
+        spec = dict(sig_data.pop("spec", {}) or {})
+        spec.setdefault("symbol", sig_data["symbol"])
+        spec.setdefault("spread_pips", sig_data["spread_pips"])
+        spec.setdefault("volume_min", 0.01)
+        spec.setdefault("volume_max", 10.0)
+        spec.setdefault("volume_step", 0.01)
+        spec.setdefault("contract_size", 100_000.0)
+        spec.setdefault("tick_size", 0.00001)
+        spec.setdefault("tick_value", 1.0)
+
+        eval_side = (sig_data["direction"] if sig_data["direction"] in ("BUY", "SELL") else sig_data.get("suggested_side", "BUY")).lower()
+        feasibility = evaluate_leverage_and_risk(
+            account=acc,
+            risk=risk,
+            symbol=sig_data["symbol"],
+            side=eval_side,
+            entry_price=sig_data["entry_price"],
+            stop_loss=sig_data["stop_loss"],
+            spread_pips=spec["spread_pips"],
+            symbol_spec=spec,
+            open_trades=open_trades,
+            daily_realized_pnl=daily_pnl,
+            account_auth=auth,
+        )
+        outcome = "SIGNAL_WAIT"
+        if sig_data["direction"] in ("BUY", "SELL"):
+            if not feasibility.allowed:
+                outcome = f"REJECTED: {feasibility.rejection_reason}"
+            elif acc.account_mode != "demo":
+                outcome = "LIVE_READ_ONLY"
+            elif auth_mode == "AUTOMATIC" and mode not in ("VIEW_ONLY", "PAUSE_TRADING"):
+                prop = TradeProposal(
+                    user_id=user.id,
+                    mt5_account_id=acc.id,
+                    symbol=sig_data["symbol"],
+                    side=sig_data["direction"].lower(),
+                    volume=feasibility.volume,
+                    entry_price=sig_data["entry_price"],
+                    stop_loss=sig_data["stop_loss"],
+                    take_profit=sig_data["take_profit"],
+                    rr_ratio=sig_data["rr_ratio"] or 2.0,
+                    calibrated_probability=sig_data["calibrated_probability"],
+                    margin_required=feasibility.margin_required,
+                    estimated_risk_amount=feasibility.estimated_risk_amount,
+                    expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+                    status="QUEUED",
+                )
+                db.add(prop)
+                db.flush()
+                try:
+                    enqueue_execution_command(
+                        db,
+                        user_id=user.id,
+                        mt5_account_id=acc.id,
+                        command_type="PLACE_AUTO_ORDER",
+                        payload={
+                            "proposal_id": prop.id,
+                            "symbol": prop.symbol,
+                            "side": prop.side,
+                            "volume": float(prop.volume),
+                            "stop_loss": float(prop.stop_loss),
+                            "take_profit": float(prop.take_profit),
+                            "mode": "mt5",
+                        },
+                        ttl_seconds=60,
+                    )
+                    outcome = f"QUEUED_AUTO ({prop.volume} lots)"
+                except ValueError as exc:
+                    prop.status = "REJECTED"
+                    prop.rejection_reason = str(exc)
+                    outcome = f"BLOCKED: {exc}"
+            elif auth_mode == "MANUAL":
+                outcome = "ELIGIBLE_MANUAL"
+            else:
+                outcome = "ANALYSIS_ONLY"
+
+        out_results.append(
+            {
+                "symbol": sig_data["symbol"],
+                "timeframe": sig_data["timeframe"],
+                "direction": sig_data["direction"],
+                "calibrated_probability": sig_data["calibrated_probability"],
+                "entry_price": sig_data["entry_price"],
+                "stop_loss": sig_data["stop_loss"],
+                "take_profit": sig_data["take_profit"],
+                "adx_14": sig_data["indicators"].get("adx_14"),
+                "rsi_14": sig_data["indicators"].get("rsi_14"),
+                "advice": sig_data["advice"],
+                "outcome": outcome,
+            }
+        )
+    db.commit()
+    return {
+        "scanned": len(out_results),
+        "account_mode": acc.account_mode,
+        "authorization_mode": auth_mode,
+        "results": out_results,
+    }
 
 
 @router.post("/ai/analyze")
@@ -177,14 +329,49 @@ def analyze_market(
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="Connect your MT5 account to analyze live broker rates.")
 
+    auth = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.mt5_account_id == acc.id,
+        AccountTradingAuthorization.user_id == user.id,
+    ).first()
+    auth_mode = auth.mode if (auth and auth.revoked_at is None) else "ANALYSIS_ONLY"
+
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+
     risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
-    pw = decrypt_secret(acc.encrypted_password)
-    try:
-        worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
-        bars_by_tf = {tf: worker.rates(req.symbol.upper(), tf, count=220) for tf in ("M5", "M15", "M30", "H1", "H4", "D1")}
-        spec = worker.symbol_spec(req.symbol.upper())
-    except MT5WorkerUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    if local_connector:
+        tel = db.query(ConnectorTelemetry).filter(
+            ConnectorTelemetry.mt5_account_id == acc.id,
+            ConnectorTelemetry.user_id == user.id,
+        ).first()
+        market_data = json.loads(tel.market_data_json) if tel else {}
+        sym_data = market_data.get(req.symbol.upper())
+        if not sym_data or not sym_data.get("bars"):
+            raise HTTPException(
+                status_code=503,
+                detail=f"Waiting for market data for {req.symbol.upper()} from your Windows MT5 connector heartbeat.",
+            )
+        bars_by_tf = sym_data["bars"]
+        spec = dict(sym_data.get("spec") or {})
+        spec.setdefault("symbol", req.symbol.upper())
+        spec.setdefault("spread_pips", float((sym_data.get("tick") or {}).get("spread_pips", 1.2)))
+        spec.setdefault("volume_min", 0.01)
+        spec.setdefault("volume_max", 10.0)
+        spec.setdefault("volume_step", 0.01)
+        spec.setdefault("contract_size", 100_000.0)
+        spec.setdefault("tick_size", 0.00001)
+        spec.setdefault("tick_value", 1.0)
+    else:
+        pw = decrypt_secret(acc.encrypted_password)
+        try:
+            worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
+            bars_by_tf = {tf: worker.rates(req.symbol.upper(), tf, count=220) for tf in ("M5", "M15", "M30", "H1", "H4", "D1")}
+            spec = worker.symbol_spec(req.symbol.upper())
+        except MT5WorkerUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     sig_data = generate_multi_asset_signal(req.symbol.upper(), bars_by_tf, primary_tf=req.timeframe, spread_pips=spec["spread_pips"])
 
@@ -206,16 +393,17 @@ def analyze_market(
         symbol_spec=spec,
         open_trades=open_trades,
         daily_realized_pnl=daily_pnl,
+        account_auth=auth,
     )
     if sig_data["direction"] in ("BUY", "SELL") and not feasibility.allowed:
         rejection_reason = feasibility.rejection_reason
 
-    if mode == "VIEW_ONLY":
-        rejection_reason = rejection_reason or "VIEW_ONLY: analysis & SL/TP advice only (no execution)."
+    if acc.account_mode != "demo":
+        rejection_reason = rejection_reason or "LIVE READ-ONLY: analysis & signals enabled; live execution is not certified."
+    elif auth_mode == "ANALYSIS_ONLY" or mode == "VIEW_ONLY":
+        rejection_reason = rejection_reason or "ANALYSIS_ONLY: analysis & SL/TP advice only (no execution)."
     elif mode == "PAUSE_TRADING":
         rejection_reason = rejection_reason or "PAUSE_TRADING: new entries paused while monitoring open positions."
-    elif mode == "SIGNAL_MODE" and not rejection_reason:
-        rejection_reason = "SIGNAL_MODE: signal generated (use Buy/Sell buttons to execute)."
 
     sig_data["indicators"]["advice"] = sig_data.get("advice", "")
     sig_data["indicators"]["suggested_side"] = sig_data.get("suggested_side", "BUY")
@@ -243,8 +431,8 @@ def analyze_market(
     proposal_created = None
     trade_executed = None
 
-    if sig_data["direction"] in ("BUY", "SELL") and feasibility and feasibility.allowed:
-        if mode == "APPROVAL_MODE":
+    if acc.account_mode == "demo" and auth_mode != "ANALYSIS_ONLY" and mode not in ("VIEW_ONLY", "PAUSE_TRADING") and sig_data["direction"] in ("BUY", "SELL") and feasibility and feasibility.allowed:
+        if auth_mode == "MANUAL":
             prop = TradeProposal(
                 user_id=user.id,
                 mt5_account_id=acc.id,
@@ -264,44 +452,50 @@ def analyze_market(
             db.add(prop)
             db.flush()
             proposal_created = prop.id
-        elif mode == "AUTO_TRADE":
-            can_execute_mt5 = (acc.account_mode == "demo") or (
-                acc.account_mode == "live" and settings.allow_live_mt5_execution
-            )
-            exec_mode = "mt5" if can_execute_mt5 else "paper"
-            ticket = None
-            fill_px = sig_data["entry_price"]
-            if can_execute_mt5:
-                try:
-                    res = worker.place_order(
-                        sig_data["symbol"],
-                        sig_data["direction"].lower(),
-                        feasibility.volume,
-                        sig_data["stop_loss"],
-                        sig_data["take_profit"],
-                    )
-                    ticket = res["ticket"]
-                    fill_px = res["price"]
-                except MT5WorkerUnavailable as exc:
-                    sig_row.rejection_reason = str(exc)
-                    db.commit()
-                    raise HTTPException(status_code=503, detail=str(exc)) from exc
-            tr = Trade(
+        elif auth_mode == "AUTOMATIC":
+            prop = TradeProposal(
                 user_id=user.id,
                 mt5_account_id=acc.id,
-                ticket=ticket,
+                signal_id=sig_row.id,
                 symbol=sig_data["symbol"],
                 side=sig_data["direction"].lower(),
-                mode=exec_mode,
                 volume=feasibility.volume,
-                entry_price=fill_px,
+                entry_price=sig_data["entry_price"],
                 stop_loss=sig_data["stop_loss"],
                 take_profit=sig_data["take_profit"],
-                status="OPEN",
+                rr_ratio=sig_data["rr_ratio"] or 2.0,
+                calibrated_probability=sig_data["calibrated_probability"],
+                margin_required=feasibility.margin_required,
+                estimated_risk_amount=feasibility.estimated_risk_amount,
+                expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
             )
-            db.add(tr)
+            db.add(prop)
             db.flush()
-            trade_executed = tr.id
+            try:
+                command = enqueue_execution_command(
+                    db,
+                    user_id=user.id,
+                    mt5_account_id=acc.id,
+                    command_type="PLACE_AUTO_ORDER",
+                    payload={
+                        "proposal_id": prop.id,
+                        "symbol": prop.symbol,
+                        "side": prop.side,
+                        "volume": float(prop.volume),
+                        "stop_loss": float(prop.stop_loss),
+                        "take_profit": float(prop.take_profit),
+                        "mode": "mt5",
+                    },
+                    ttl_seconds=60,
+                )
+                prop.status = "QUEUED"
+                proposal_created = prop.id
+                realtime_bus.publish_sync(user.id, "execution_queued", {"command_id": command.id, "proposal_id": prop.id, "mode": "AUTOMATIC"})
+            except ValueError as exc:
+                prop.status = "PENDING"
+                prop.rejection_reason = str(exc)
+                sig_row.rejection_reason = str(exc)
+                rejection_reason = str(exc)
 
     db.commit()
     realtime_bus.publish_sync(user.id, "ai_signal", {"symbol": sig_data["symbol"], "direction": sig_data["direction"], "proposal_id": proposal_created})
@@ -365,60 +559,36 @@ def execute_signal(
     if not sig:
         raise HTTPException(status_code=404, detail="Signal not found.")
 
-    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
-    if not acc or acc.connection_status != "CONNECTED":
-        raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    if req.mode in ("mt5", "live"):
+        raise HTTPException(
+            status_code=409,
+            detail="Direct signal execution is disabled. Create a trade proposal and approve it in APPROVAL_MODE; approved demo orders are sent through your Windows connector.",
+        )
 
     side = (req.side or (sig.direction.lower() if sig.direction in ("BUY", "SELL") else "buy")).lower()
-    risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
-    pw = decrypt_secret(acc.encrypted_password)
-    try:
-        worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
-        spec = worker.symbol_spec(sig.symbol)
-    except MT5WorkerUnavailable as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    live_entry = float(spec["ask"] if side == "buy" else spec["bid"])
-    sl_dist = abs(float(sig.entry_price) - float(sig.stop_loss or live_entry))
-    sl = round(live_entry - sl_dist if side == "buy" else live_entry + sl_dist, int(spec["digits"]))
-    tp = round(live_entry + sl_dist * 2.0 if side == "buy" else live_entry - sl_dist * 2.0, int(spec["digits"]))
-
-    open_trades = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "OPEN").all()
-    feas = evaluate_leverage_and_risk(acc, risk, sig.symbol, side, live_entry, sl, spec["spread_pips"], spec, open_trades, 0.0)
-    if not feas.allowed:
-        raise HTTPException(status_code=400, detail=feas.rejection_reason or "Risk check failed.")
-
-    vol = min(req.volume or feas.volume, float(risk.max_lot_size))
-    ticket = None
-    fill_px = live_entry
-    if req.mode in ("mt5", "live"):
-        if acc.account_mode == "live" and not settings.allow_live_mt5_execution:
-            raise HTTPException(status_code=403, detail="Live MT5 execution is disabled on server configuration.")
-        try:
-            res = worker.place_order(sig.symbol, side, vol, sl, tp)
-            ticket = res["ticket"]
-            fill_px = res["price"]
-        except MT5WorkerUnavailable as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    tr = Trade(
+    if side not in ("buy", "sell") or sig.stop_loss is None or sig.take_profit is None:
+        raise HTTPException(status_code=422, detail="A paper trade requires a valid direction, stop loss and take profit.")
+    volume = float(req.volume or 0.01)
+    if volume <= 0:
+        raise HTTPException(status_code=422, detail="Paper trade volume must be positive.")
+    trade = Trade(
         user_id=user.id,
-        mt5_account_id=acc.id,
-        ticket=ticket,
+        mt5_account_id=sig.mt5_account_id,
+        ticket=None,
         symbol=sig.symbol,
         side=side,
-        mode=req.mode,
-        volume=vol,
-        entry_price=fill_px,
-        stop_loss=sl,
-        take_profit=tp,
+        mode="paper",
+        volume=volume,
+        entry_price=float(sig.entry_price),
+        stop_loss=float(sig.stop_loss),
+        take_profit=float(sig.take_profit),
         status="OPEN",
     )
-    db.add(tr)
+    db.add(trade)
     db.commit()
-    db.refresh(tr)
-    record_audit(db, "SIGNAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"side": side, "mode": req.mode})
-    return {"trade_id": tr.id, "ticket": ticket, "symbol": sig.symbol, "side": side, "entry_price": fill_px, "sl": sl, "tp": tp}
+    db.refresh(trade)
+    record_audit(db, "SIGNAL_EXECUTED", "trade", user_id=user.id, resource_id=trade.id, details={"side": side, "mode": "paper"})
+    return {"trade_id": trade.id, "ticket": None, "symbol": sig.symbol, "side": side, "entry_price": trade.entry_price, "sl": trade.stop_loss, "tp": trade.take_profit}
 
 
 @router.get("/proposals")
@@ -476,33 +646,72 @@ def approve_proposal(
     if not acc:
         raise HTTPException(status_code=400, detail="MT5 account not found.")
 
-    ticket = None
-    fill_price = prop.entry_price
     if req.mode in ("live", "mt5"):
-        if acc.account_mode == "live" and not settings.allow_live_mt5_execution:
-            raise HTTPException(status_code=403, detail="Live MT5 execution is disabled on server configuration.")
-        pw = decrypt_secret(acc.encrypted_password)
+        if acc.account_mode == "live" or req.mode == "live":
+            raise HTTPException(status_code=403, detail="Live execution is disabled. Live accounts remain analysis-only.")
+        auth = db.query(AccountTradingAuthorization).filter(
+            AccountTradingAuthorization.mt5_account_id == acc.id,
+            AccountTradingAuthorization.user_id == user.id,
+        ).first()
+        if not auth or auth.mode != "MANUAL" or auth.revoked_at is not None:
+            raise HTTPException(status_code=403, detail="Account authorization must be MANUAL (and not revoked) to approve manual orders.")
+        risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
+        open_trades = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "OPEN").all()
+        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        today_closed = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "CLOSED", Trade.closed_at >= today_start).all()
+        daily_pnl = sum(t.pnl for t in today_closed)
+        spec_fallback = {"volume_min": 0.01, "volume_max": 50.0, "volume_step": 0.01, "contract_size": 100_000.0, "tick_size": 0.00001, "tick_value": 1.0}
+        feas = evaluate_leverage_and_risk(
+            account=acc,
+            risk=risk,
+            symbol=prop.symbol,
+            side=prop.side.lower(),
+            entry_price=float(prop.entry_price),
+            stop_loss=float(prop.stop_loss),
+            spread_pips=1.0,
+            symbol_spec=spec_fallback,
+            open_trades=open_trades,
+            daily_realized_pnl=daily_pnl,
+            account_auth=auth,
+        )
+        if not feas.allowed:
+            raise HTTPException(status_code=400, detail=feas.rejection_reason or "Risk validation failed before execution.")
+        if float(prop.volume) > min(float(risk.max_lot_size), float(auth.max_lot_size)):
+            raise HTTPException(status_code=400, detail="Proposal volume exceeds maximum permitted lot size.")
         try:
-            worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
-            res = worker.place_order(prop.symbol, prop.side, prop.volume, prop.stop_loss, prop.take_profit)
-            ticket = res["ticket"]
-            fill_price = res["price"]
-        except MT5WorkerUnavailable as exc:
-            prop.status = "FAILED"
-            prop.rejection_reason = str(exc)
-            db.commit()
+            command = enqueue_execution_command(
+                db,
+                user_id=user.id,
+                mt5_account_id=acc.id,
+                command_type="PLACE_APPROVED_ORDER",
+                payload={
+                    "proposal_id": prop.id,
+                    "symbol": prop.symbol,
+                    "side": prop.side.lower(),
+                    "volume": float(prop.volume),
+                    "stop_loss": float(prop.stop_loss),
+                    "take_profit": float(prop.take_profit),
+                    "mode": "mt5",
+                },
+                ttl_seconds=60,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        prop.status = "QUEUED"
+        db.commit()
+        realtime_bus.publish_sync(user.id, "execution_queued", {"command_id": command.id, "proposal_id": prop.id})
+        return {"status": "QUEUED", "command_id": command.id, "proposal_id": prop.id, "message": "Order queued for your Windows connector after final local validation."}
 
     tr = Trade(
         user_id=user.id,
         mt5_account_id=acc.id,
         proposal_id=prop.id,
-        ticket=ticket,
+        ticket=None,
         symbol=prop.symbol,
         side=prop.side,
-        mode=req.mode,
+        mode="paper",
         volume=prop.volume,
-        entry_price=fill_price,
+        entry_price=prop.entry_price,
         stop_loss=prop.stop_loss,
         take_profit=prop.take_profit,
         status="OPEN",
@@ -511,7 +720,7 @@ def approve_proposal(
     db.add(tr)
     db.commit()
     db.refresh(tr)
-    record_audit(db, "PROPOSAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"mode": req.mode})
+    record_audit(db, "PROPOSAL_EXECUTED", "trade", user_id=user.id, resource_id=tr.id, details={"mode": "paper"})
     return {"status": "EXECUTED", "trade_id": tr.id, "entry_price": tr.entry_price}
 
 

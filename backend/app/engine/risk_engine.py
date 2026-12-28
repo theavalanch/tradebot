@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from app.models.domain import MT5Account, RiskSetting, Trade
+from app.models.domain import AccountTradingAuthorization, MT5Account, RiskSetting, Trade
 
 
 def current_fx_session(now: datetime | None = None) -> str:
@@ -16,6 +16,13 @@ def current_fx_session(now: datetime | None = None) -> str:
     if 13 <= hr < 21:
         return "NEW_YORK"
     return "ASIAN"
+
+
+def is_within_trading_hours(start_hour: int, end_hour: int, now: datetime | None = None) -> bool:
+    hr = (now or datetime.now(timezone.utc)).hour
+    if start_hour <= end_hour:
+        return start_hour <= hr <= end_hour
+    return hr >= start_hour or hr <= end_hour
 
 
 @dataclass
@@ -39,11 +46,13 @@ def evaluate_leverage_and_risk(
     open_trades: list[Trade],
     daily_realized_pnl: float,
     peak_equity: float | None = None,
+    account_auth: AccountTradingAuthorization | None = None,
+    now: datetime | None = None,
 ) -> FeasibilityResult:
     """
     Leverage-aligned risk and $5+ account feasibility engine.
     Checks broker min lot, leverage-based margin requirement, risk-per-trade limit,
-    daily loss, max drawdown, open trades, correlation, spread, session, and emergency stop.
+    daily loss, max drawdown, open trades, correlation, spread, session, trading hours, and emergency stop.
     """
     if risk.emergency_stop:
         return FeasibilityResult(False, 0.0, 0.0, 0.0, "Emergency stop is active.")
@@ -58,8 +67,18 @@ def evaluate_leverage_and_risk(
     if allowed_instruments and symbol.upper() not in [s.upper() for s in allowed_instruments]:
         return FeasibilityResult(False, 0.0, 0.0, 0.0, f"Instrument {symbol} is not in user's allowed list.")
 
+    if account_auth is not None:
+        auth_instruments = json.loads(account_auth.allowed_instruments_json or "[]")
+        if auth_instruments and symbol.upper() not in [s.upper() for s in auth_instruments]:
+            return FeasibilityResult(False, 0.0, 0.0, 0.0, f"Instrument {symbol} is not permitted in this account's authorization.")
+
+    hrs_start = int(risk.trading_hours_start if getattr(risk, "trading_hours_start", None) is not None else 0)
+    hrs_end = int(risk.trading_hours_end if getattr(risk, "trading_hours_end", None) is not None else 23)
+    if not is_within_trading_hours(hrs_start, hrs_end, now=now):
+        return FeasibilityResult(False, 0.0, 0.0, 0.0, f"Outside configured trading hours ({hrs_start:02d}:00-{hrs_end:02d}:59 UTC).")
+
     allowed_sessions = json.loads(risk.allowed_sessions_json or "[]")
-    sess = current_fx_session()
+    sess = current_fx_session(now=now)
     if allowed_sessions and sess not in allowed_sessions:
         return FeasibilityResult(False, 0.0, 0.0, 0.0, f"Current session ({sess}) is disabled in risk settings.")
 
@@ -75,6 +94,8 @@ def evaluate_leverage_and_risk(
         )
 
     max_open = int(risk.max_open_trades if risk.max_open_trades is not None else 3)
+    if account_auth is not None:
+        max_open = min(max_open, int(account_auth.max_open_positions))
     if len(open_trades) >= max_open:
         return FeasibilityResult(False, 0.0, 0.0, 0.0, f"Max open trades ({max_open}) reached.")
 
@@ -97,6 +118,8 @@ def evaluate_leverage_and_risk(
 
     # Daily loss & account drawdown checks
     max_daily_pct = float(risk.max_daily_loss_pct if risk.max_daily_loss_pct is not None else 2.0)
+    if account_auth is not None:
+        max_daily_pct = min(max_daily_pct, float(account_auth.max_daily_loss_pct))
     max_dd_pct = float(risk.max_drawdown_pct if risk.max_drawdown_pct is not None else 10.0)
     max_daily_loss_cash = equity * (max_daily_pct / 100.0)
     if daily_realized_pnl <= -max_daily_loss_cash:
@@ -109,7 +132,10 @@ def evaluate_leverage_and_risk(
 
     # Broker contract specs & leverage-aligned margin
     vol_min = float(symbol_spec.get("volume_min", 0.01))
-    vol_max = min(float(risk.max_lot_size), float(symbol_spec.get("volume_max", risk.max_lot_size)))
+    user_max_lot = float(risk.max_lot_size)
+    if account_auth is not None:
+        user_max_lot = min(user_max_lot, float(account_auth.max_lot_size))
+    vol_max = min(user_max_lot, float(symbol_spec.get("volume_max", user_max_lot)))
     vol_step = float(symbol_spec.get("volume_step", 0.01))
     contract_size = float(symbol_spec.get("contract_size", 100_000.0))
     tick_size = float(symbol_spec.get("tick_size", 0.00001))
@@ -133,17 +159,20 @@ def evaluate_leverage_and_risk(
     if loss_per_lot <= 0:
         return FeasibilityResult(False, 0.0, 0.0, 0.0, "Invalid tick specification for risk calculation.")
 
-    max_risk_cash = equity * (risk.risk_per_trade_pct / 100.0)
+    effective_risk_pct = float(risk.risk_per_trade_pct)
+    if account_auth is not None:
+        effective_risk_pct = min(effective_risk_pct, float(account_auth.risk_per_trade_pct))
+    max_risk_cash = equity * (effective_risk_pct / 100.0)
     min_lot_risk = loss_per_lot * vol_min
     if min_lot_risk > max_risk_cash:
         needed_risk_pct = round((min_lot_risk / equity) * 100.0 + 0.1, 2) if equity > 0 else 1.0
-        needed_equity = round((min_lot_risk / max(risk.risk_per_trade_pct / 100.0, 0.001)), 2)
+        needed_equity = round((min_lot_risk / max(effective_risk_pct / 100.0, 0.001)), 2)
         return FeasibilityResult(
             False,
             0.0,
             round(min_lot_margin, 2),
             round(min_lot_risk, 2),
-            f"Small-account protection: min lot {vol_min} risks ${min_lot_risk:.2f}, exceeding {risk.risk_per_trade_pct}% (${max_risk_cash:.2f}). Advice: set Risk/Trade >= {needed_risk_pct}% or fund equity >= ${needed_equity:.2f}.",
+            f"Small-account protection: min lot {vol_min} risks ${min_lot_risk:.2f}, exceeding {effective_risk_pct}% (${max_risk_cash:.2f}). Advice: set Risk/Trade >= {needed_risk_pct}% or fund equity >= ${needed_equity:.2f}.",
         )
 
     lots_by_risk = max_risk_cash / loss_per_lot

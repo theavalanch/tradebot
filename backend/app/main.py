@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import admin, auth, connector, mt5_accounts, trading
 from app.core.config import settings
-from app.core.database import Base, SessionLocal, engine
+from app.core.database import SessionLocal
 from app.core.security import decode_access_token, hash_password
 from app.models.domain import RiskSetting, TradingPermission, User
 from app.services.redis_bus import realtime_bus
@@ -39,7 +39,6 @@ def _bootstrap_admin() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
     _bootstrap_admin()
     trade_monitor.start()
     try:

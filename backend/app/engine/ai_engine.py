@@ -64,6 +64,29 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     vol_ma = out["tick_volume"].rolling(20, min_periods=1).mean().replace(0.0, np.nan)
     out["vol_ratio"] = (out["tick_volume"] / vol_ma).fillna(1.0)
+
+    # Bollinger Bands (20, 2.0)
+    bb_mid = close.rolling(20, min_periods=1).mean()
+    bb_std = close.rolling(20, min_periods=1).std(ddof=0).fillna(0.0)
+    out["bb_mid"] = bb_mid
+    out["bb_upper"] = bb_mid + 2.0 * bb_std
+    out["bb_lower"] = bb_mid - 2.0 * bb_std
+    bb_span = (out["bb_upper"] - out["bb_lower"]).replace(0.0, np.nan)
+    out["bb_pct_b"] = ((close - out["bb_lower"]) / bb_span).fillna(0.5).clip(-0.5, 1.5)
+    out["bb_width"] = (bb_span / bb_mid.replace(0.0, np.nan)).fillna(0.0)
+
+    # ADX(14) & Directional Movement (+DI / -DI)
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    atr_safe = out["atr_14"].replace(0.0, np.nan)
+    plus_di = 100.0 * (plus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr_safe)
+    minus_di = 100.0 * (minus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr_safe)
+    dx = 100.0 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan))
+    out["plus_di"] = plus_di.fillna(20.0)
+    out["minus_di"] = minus_di.fillna(20.0)
+    out["adx_14"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(20.0)
     return out
 
 
@@ -187,6 +210,10 @@ def _ml_features(ind: pd.DataFrame) -> pd.DataFrame:
     feat["ema_9_21"] = ((ind["ema_9"] - ind["ema_21"]) / atr).fillna(0.0)
     feat["ema_50_200"] = ((ind["ema_50"] - ind["ema_200"]) / atr).fillna(0.0)
     feat["vol_ratio"] = ind["vol_ratio"].clip(0.0, 5.0).fillna(1.0)
+    feat["bb_pct_b"] = ind["bb_pct_b"].fillna(0.5)
+    feat["bb_width"] = ind["bb_width"].clip(0.0, 0.2).fillna(0.0)
+    feat["adx_norm"] = (ind["adx_14"] / 50.0).clip(0.0, 2.0).fillna(0.4)
+    feat["di_diff"] = ((ind["plus_di"] - ind["minus_di"]) / 50.0).clip(-1.0, 1.0).fillna(0.0)
     return feat.replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
 
@@ -274,10 +301,26 @@ def generate_multi_asset_signal(
         latest_ob = struct["order_blocks"][-1]
         ob_bonus = 0.10 if latest_ob["type"] == "demand_ob" else -0.10
 
+    adx = float(last["adx_14"])
+    di_bias = 0.08 if float(last["plus_di"]) > float(last["minus_di"]) else -0.08
+    if adx < 16.0:
+        di_bias *= 0.25
+
     composite = max(
         -1.0,
-        min(1.0, 0.45 * mtf_bias + 0.30 * struct["structure_score"] + 0.15 * (fib_bonus + ob_bonus) + (0.20 * ml_dir if ml_prob is not None else 0.0)),
+        min(
+            1.0,
+            0.40 * mtf_bias
+            + 0.28 * struct["structure_score"]
+            + 0.14 * (fib_bonus + ob_bonus)
+            + di_bias
+            + (0.20 * ml_dir if ml_prob is not None else 0.0),
+        ),
     )
+    # Dampen directional conviction in weak/choppy ADX regimes (< 16)
+    if adx < 16.0 and abs(composite) < 0.30:
+        composite *= 0.70
+
     cal_prob = round(min(0.92, max(0.50, 0.50 + 0.40 * abs(composite))), 4)
     if ml_prob is not None:
         dir_prob = ml_prob if composite >= 0 else (1.0 - ml_prob)
@@ -335,8 +378,38 @@ def generate_multi_asset_signal(
             "ema_50": round(float(last["ema_50"]), 5),
             "ema_200": round(float(last["ema_200"]), 5),
             "atr_14": round(atr, 5),
+            "adx_14": round(adx, 2),
+            "bb_upper": round(float(last["bb_upper"]), 5),
+            "bb_lower": round(float(last["bb_lower"]), 5),
+            "bb_pct_b": round(float(last["bb_pct_b"]), 3),
             "vol_ratio": round(float(last["vol_ratio"]), 2),
             "volatility_regime": volatility_regime,
             "mtf_scores": tf_scores,
         },
     }
+
+
+def deep_scan_all_pairs(
+    market_data: dict[str, dict[str, Any]],
+    primary_tf: str = "H1",
+) -> list[dict[str, Any]]:
+    """Run deep MTF + SMC + ML analysis across every available symbol and rank by calibrated conviction."""
+    results: list[dict[str, Any]] = []
+    for sym, sym_data in market_data.items():
+        bars_by_tf = sym_data.get("bars") if isinstance(sym_data, dict) else None
+        if not bars_by_tf:
+            continue
+        spec = sym_data.get("spec") or {}
+        tick = sym_data.get("tick") or {}
+        spread = float(spec.get("spread_pips") or tick.get("spread_pips") or 1.2)
+        try:
+            sig = generate_multi_asset_signal(sym, bars_by_tf, primary_tf=primary_tf, spread_pips=spread)
+            sig["spec"] = spec
+            results.append(sig)
+        except Exception:
+            continue
+    results.sort(
+        key=lambda item: (1 if item["direction"] in ("BUY", "SELL") else 0, float(item["calibrated_probability"])),
+        reverse=True,
+    )
+    return results

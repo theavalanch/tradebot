@@ -64,13 +64,30 @@ export default function App() {
   // MT5 connect form (password held in React state only during submission, never persisted)
   const [mt5Login, setMt5Login] = useState('');
   const [mt5Server, setMt5Server] = useState('');
-  const [mt5Password, setMt5Password] = useState('');
   const [mt5Mode, setMt5Mode] = useState<'demo' | 'live'>('demo');
+  const [connectorToken, setConnectorToken] = useState('');
+  const [connectorState, setConnectorState] = useState<{ connected: boolean; status: string; last_heartbeat_at: string | null; alert: string | null } | null>(null);
+  const [commands, setCommands] = useState<Record<string, unknown>[]>([]);
+  const [openPositions, setOpenPositions] = useState<Record<string, unknown>[]>([]);
+  const [historicalDeals, setHistoricalDeals] = useState<Record<string, unknown>[]>([]);
+  const [accountAuthDetail, setAccountAuthDetail] = useState<Record<string, unknown> | null>(null);
+  const [accountAuthorization, setAccountAuthorization] = useState('ANALYSIS_ONLY');
+  const [authorizationConfirmed, setAuthorizationConfirmed] = useState(false);
+  const [confirmPhrase, setConfirmPhrase] = useState('');
+  const [authLimits, setAuthLimits] = useState({
+    max_lot_size: 0.05,
+    risk_per_trade_pct: 0.5,
+    max_daily_loss_pct: 2,
+    max_open_positions: 2,
+    allowed_instruments: 'EURUSD,GBPUSD,XAUUSD',
+  });
+  const [editingPos, setEditingPos] = useState<{ ticket: number; stop_loss: string; take_profit: string } | null>(null);
 
   // AI analyze & backtest controls
   const [symbol, setSymbol] = useState('EURUSD');
   const [timeframe, setTimeframe] = useState('H1');
   const [instruments, setInstruments] = useState<string[]>(['EURUSD', 'GBPUSD', 'USDJPY', 'XAUUSD', 'BTCUSD']);
+  const [scanResults, setScanResults] = useState<Record<string, unknown>[]>([]);
 
   // Admin state
   const [adminUsers, setAdminUsers] = useState<Record<string, unknown>[]>([]);
@@ -85,7 +102,7 @@ export default function App() {
 
   const loadDashboard = useCallback(async () => {
     try {
-      const [me, mt5, perm, rk, sigs, props, trs, pf, act, inst, bts] = await Promise.all([
+      const [me, mt5, perm, rk, sigs, props, trs, pf, act, inst, bts, cstat, cmds, pos] = await Promise.all([
         api.me(),
         api.getMT5().catch(() => ({ account: null })),
         api.getPermissions().catch(() => ({ mode: 'APPROVAL_MODE' })),
@@ -97,6 +114,9 @@ export default function App() {
         api.activity().catch(() => ({ activity: [] })),
         api.instruments().catch(() => ({ instruments: ['EURUSD', 'XAUUSD', 'BTCUSD'] })),
         api.backtests().catch(() => ({ backtests: [] })),
+        api.connectorStatus().catch(() => null),
+        api.connectorCommands().catch(() => ({ commands: [] })),
+        api.positions().catch(() => ({ open_positions: [], historical_deals: [] })),
       ]);
       setUser(me);
       setMt5Account(mt5.account);
@@ -109,6 +129,28 @@ export default function App() {
       setActivity(act.activity);
       setInstruments(inst.instruments);
       setBacktests(bts.backtests);
+      setConnectorState(cstat);
+      setCommands(cmds.commands);
+      setOpenPositions(pos.open_positions);
+      setHistoricalDeals(pos.historical_deals);
+      if (mt5.account && (mt5.account as Record<string, unknown>).id) {
+        const auth = await api.getAccountAuthorization(String((mt5.account as Record<string, unknown>).id)).catch(() => null);
+        if (auth) {
+          setAccountAuthDetail(auth);
+          setAccountAuthorization(String(auth.mode || 'ANALYSIS_ONLY'));
+          setAuthLimits({
+            max_lot_size: Number(auth.max_lot_size ?? 0.05),
+            risk_per_trade_pct: Number(auth.risk_per_trade_pct ?? 0.5),
+            max_daily_loss_pct: Number(auth.max_daily_loss_pct ?? 2),
+            max_open_positions: Number(auth.max_open_positions ?? 2),
+            allowed_instruments: Array.isArray(auth.allowed_instruments)
+              ? (auth.allowed_instruments as string[]).join(',')
+              : 'EURUSD,GBPUSD,XAUUSD',
+          });
+        }
+      } else {
+        setAccountAuthDetail(null);
+      }
     } catch {
       setAuthToken(null);
       setUser(null);
@@ -198,24 +240,21 @@ export default function App() {
     setBusy(true);
     setError('');
     setNotice('');
+    setConnectorToken('');
     try {
-      const res = await api.connectMT5({
+      const registered = await api.registerLocalMT5({
         label: 'My MT5 Account',
         login: mt5Login,
         server: mt5Server,
-        password: mt5Password,
         account_mode: mt5Mode,
       });
-      setMt5Password(''); // immediately clear secret from memory
-      setMt5Account(res.account);
-      if (String(res.account.connection_status) === 'CONNECTED') {
-        setNotice(`MT5 connected (1:${String(res.account.leverage)} leverage)`);
-      } else {
-        setError(String(res.account.last_error || 'MT5 connection failed.'));
-      }
+      const connector = await api.registerConnector(String(registered.account.id));
+      setMt5Account(registered.account);
+      setConnectorToken(connector.connector_token);
+      setNotice('MT5 account identity registered. Sign in to this account in the local Windows MT5 terminal, then configure the Acebot connector with the one-time token below.');
       await loadDashboard();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'MT5 connection failed.');
+      setError(err instanceof Error ? err.message : 'MT5 local registration failed.');
     } finally {
       setBusy(false);
     }
@@ -236,6 +275,23 @@ export default function App() {
     }
   }
 
+  async function handleDeepScanAll() {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.scanAll(timeframe);
+      setScanResults(res.results);
+      setTab('trading');
+      setNotice(`Deep scan completed across ${res.scanned} pairs (${res.account_mode.toUpperCase()} · ${res.authorization_mode}).`);
+      await loadDashboard();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Deep scan failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleModalExecute() {
     if (!analysisModal) return;
     setBusy(true);
@@ -244,12 +300,17 @@ export default function App() {
       const execSide = (analysisModal.direction === 'BUY' || analysisModal.direction === 'SELL'
         ? String(analysisModal.direction)
         : String(analysisModal.suggested_side || 'BUY')).toLowerCase() as 'buy' | 'sell';
+      let result: Record<string, unknown> = {};
       if (analysisModal.proposal_id) {
-        await api.approveProposal(String(analysisModal.proposal_id), 'mt5');
+        result = await api.approveProposal(String(analysisModal.proposal_id), 'mt5');
       } else if (analysisModal.signal_id) {
-        await api.executeSignal(String(analysisModal.signal_id), execSide, 'mt5');
+        result = await api.executeSignal(String(analysisModal.signal_id), execSide, 'mt5');
       }
-      setNotice(`Trade executed on MT5 (${execSide.toUpperCase()} ${String(analysisModal.symbol)}). Active trade is now monitored by Acebot.`);
+      setNotice(
+        result.status === 'QUEUED' || result.command_id
+          ? `Order queued for Windows MT5 connector (${execSide.toUpperCase()} ${String(analysisModal.symbol)}). Track status in Signals & Orders.`
+          : `Trade executed (${execSide.toUpperCase()} ${String(analysisModal.symbol)}).`,
+      );
       setAnalysisModal(null);
       await loadDashboard();
     } catch (err) {
@@ -510,6 +571,9 @@ export default function App() {
             <button onClick={() => void handleAnalyze()} disabled={busy} className="col-span-2 sm:col-span-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3 py-2 sm:py-1.5 rounded-lg text-xs">
               Run AI Analysis
             </button>
+            <button onClick={() => void handleDeepScanAll()} disabled={busy} className="col-span-2 sm:col-span-1 bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-3 py-2 sm:py-1.5 rounded-lg text-xs">
+              Deep Scan All Pairs
+            </button>
             <button onClick={() => void api.monitorNow().then((r) => { setNotice(r.actions.length ? `Monitor: ${JSON.stringify(r.actions)}` : 'Monitor checked open trades: no exits needed.'); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Monitor failed'))} className="bg-slate-800 hover:bg-slate-700 px-3 py-2 sm:py-1.5 rounded-lg text-xs">
               Monitor Trades
             </button>
@@ -589,6 +653,28 @@ export default function App() {
 
         {tab === 'trading' && (
           <div className="space-y-6">
+            {scanResults.length > 0 && (
+              <div className="bg-slate-900 border border-sky-800/60 rounded-xl p-4 overflow-x-auto">
+                <h3 className="font-semibold text-sm mb-3 text-sky-300">Deep Multi-Pair Scan Results ({scanResults.length} pairs)</h3>
+                <table className="w-full text-xs text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr><th className="py-2">Symbol</th><th>Dir</th><th>Prob</th><th>ADX / RSI</th><th>Entry / SL / TP</th><th>Outcome</th></tr>
+                  </thead>
+                  <tbody>
+                    {scanResults.map((r) => (
+                      <tr key={String(r.symbol)} className="border-b border-slate-800/60">
+                        <td className="py-2 font-mono font-semibold">{String(r.symbol)}</td>
+                        <td className={r.direction === 'BUY' ? 'text-emerald-400 font-semibold' : r.direction === 'SELL' ? 'text-red-400 font-semibold' : 'text-slate-400'}>{String(r.direction)}</td>
+                        <td className="font-mono">{(Number(r.calibrated_probability) * 100).toFixed(1)}%</td>
+                        <td className="font-mono">{String(r.adx_14 ?? '—')} / {String(r.rsi_14 ?? '—')}</td>
+                        <td className="font-mono">{String(r.entry_price)} / {String(r.stop_loss)} / {String(r.take_profit)}</td>
+                        <td className="text-slate-300">{String(r.outcome || '—')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
               <h3 className="font-semibold text-sm mb-3">AI Multi-Asset Signals</h3>
               <table className="w-full text-xs text-left">
@@ -614,6 +700,99 @@ export default function App() {
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="font-semibold text-sm">Live Open Positions ({openPositions.length})</h3>
+                <button onClick={() => void api.syncMT5().then(() => { setNotice('Sync requested.'); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Sync failed'))} className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs">Sync Positions</button>
+              </div>
+              {openPositions.length === 0 ? (
+                <p className="text-xs text-slate-400">No open positions reported by connector.</p>
+              ) : (
+                <table className="w-full text-xs text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr><th className="py-2">Ticket</th><th>Symbol</th><th>Side</th><th>Vol</th><th>Open / Current</th><th>SL / TP</th><th>Profit</th><th>Actions</th></tr>
+                  </thead>
+                  <tbody>
+                    {openPositions.map((p) => {
+                      const ticket = Number(p.ticket);
+                      const isEditing = editingPos?.ticket === ticket;
+                      return (
+                        <tr key={ticket} className="border-b border-slate-800/60">
+                          <td className="py-2 font-mono">{ticket}</td>
+                          <td className="font-mono font-semibold">{String(p.symbol)}</td>
+                          <td>{String(p.side || '').toUpperCase()}</td>
+                          <td className="font-mono">{String(p.volume)}</td>
+                          <td className="font-mono">{String(p.price_open)} → {String(p.price_current)}</td>
+                          <td className="font-mono">
+                            {isEditing ? (
+                              <div className="flex gap-1">
+                                <input className="w-20 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5" placeholder="SL" value={editingPos.stop_loss} onChange={(e) => setEditingPos({ ...editingPos, stop_loss: e.target.value })} />
+                                <input className="w-20 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5" placeholder="TP" value={editingPos.take_profit} onChange={(e) => setEditingPos({ ...editingPos, take_profit: e.target.value })} />
+                              </div>
+                            ) : (
+                              `${String(p.sl ?? '—')} / ${String(p.tp ?? '—')}`
+                            )}
+                          </td>
+                          <td className={`font-mono ${Number(p.profit) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{Number(p.profit || 0).toFixed(2)}</td>
+                          <td className="space-x-1 whitespace-nowrap">
+                            {isEditing ? (
+                              <>
+                                <button onClick={() => void api.modifyPosition(ticket, editingPos.stop_loss ? Number(editingPos.stop_loss) : null, editingPos.take_profit ? Number(editingPos.take_profit) : null).then(() => { setEditingPos(null); setNotice(`Modify SL/TP queued for #${ticket}`); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Modify failed'))} className="px-2 py-1 rounded bg-emerald-600">Save</button>
+                                <button onClick={() => setEditingPos(null)} className="px-2 py-1 rounded bg-slate-700">Cancel</button>
+                              </>
+                            ) : (
+                              <>
+                                <button onClick={() => void api.breakevenPosition(ticket).then(() => { setNotice(`Break-even queued for #${ticket}`); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Break-even failed'))} className="px-2 py-1 rounded bg-sky-700">BE</button>
+                                <button onClick={() => setEditingPos({ ticket, stop_loss: String(p.sl ?? ''), take_profit: String(p.tp ?? '') })} className="px-2 py-1 rounded bg-slate-700">SL/TP</button>
+                                <button onClick={() => void api.closePosition(ticket).then(() => { setNotice(`Close queued for #${ticket}`); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Close failed'))} className="px-2 py-1 rounded bg-red-800">Close</button>
+                              </>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+              <h3 className="font-semibold text-sm mb-1">Connector Execution Queue</h3>
+              <p className="text-[11px] text-slate-400 mb-3">Shows actual broker execution lifecycle. Queued or claimed orders are never shown as executed.</p>
+              {commands.length === 0 ? (
+                <p className="text-xs text-slate-400">No execution commands yet.</p>
+              ) : (
+                <table className="w-full text-xs text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr><th className="py-2">Command</th><th>Status</th><th>Details</th><th>Result</th><th>Created</th></tr>
+                  </thead>
+                  <tbody>
+                    {commands.map((c) => {
+                      const st = String(c.status || '');
+                      const badge = st === 'EXECUTED'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : st === 'PARTIALLY_FILLED'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : st === 'PENDING' || st === 'CLAIMED'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-red-500/20 text-red-300';
+                      const payload = (c.payload || {}) as Record<string, unknown>;
+                      const res = (c.result || {}) as Record<string, unknown>;
+                      return (
+                        <tr key={String(c.id)} className="border-b border-slate-800/60">
+                          <td className="py-2 font-mono">{String(c.command_type)}</td>
+                          <td><span className={`px-2 py-0.5 rounded font-mono text-[11px] ${badge}`}>{st}</span></td>
+                          <td className="font-mono">{String(payload.symbol || payload.ticket || '—')} {String(payload.side || '')} {payload.volume ? `${String(payload.volume)} lots` : ''}</td>
+                          <td className="text-slate-300">{String(res.message || res.error || (res.order_id ? `Order #${String(res.order_id)}` : '—'))}</td>
+                          <td className="text-slate-400">{c.created_at ? new Date(String(c.created_at)).toLocaleString() : '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
               <h3 className="font-semibold text-sm mb-3">Trades History</h3>
               <table className="w-full text-xs text-left">
                 <thead className="text-slate-400 border-b border-slate-800">
@@ -634,28 +813,106 @@ export default function App() {
                   ))}
                 </tbody>
               </table>
+              {historicalDeals.length > 0 && (
+                <div className="mt-4 pt-3 border-t border-slate-800">
+                  <h4 className="font-semibold text-xs text-slate-300 mb-2">Broker Historical Deals (MT5 Telemetry)</h4>
+                  <div className="space-y-1 max-h-40 overflow-y-auto text-xs font-mono">
+                    {historicalDeals.slice(0, 20).map((d, i) => (
+                      <div key={i} className="flex justify-between text-slate-300 border-b border-slate-800/40 py-1">
+                        <span>#{String(d.ticket)} {String(d.symbol)} {String(d.volume)} @ {String(d.price)}</span>
+                        <span className={Number(d.profit) >= 0 ? 'text-emerald-400' : 'text-red-400'}>{Number(d.profit || 0).toFixed(2)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
 
         {tab === 'mt5' && (
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 max-w-xl">
-            <h3 className="font-semibold text-sm mb-1">Connect Personal MetaTrader 5 Account</h3>
-            <p className="text-xs text-slate-400 mb-4">Credentials are encrypted with versioned AES/Fernet keys in the backend vault and never stored in browser storage.</p>
+            <h3 className="font-semibold text-sm mb-1">Register Local MetaTrader 5 Account</h3>
+            <p className="text-xs text-slate-400 mb-4">Your broker password stays inside the MT5 desktop terminal on your Windows computer. Acebot stores only the account identity and connector status.</p>
             <form onSubmit={handleConnectMT5} className="space-y-3 text-sm">
               <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" placeholder="MT5 Login (Account Number)" value={mt5Login} onChange={(e) => setMt5Login(e.target.value)} required />
               <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" placeholder="Broker Server (e.g. Exness-MT5Trial)" value={mt5Server} onChange={(e) => setMt5Server(e.target.value)} required />
-              <input className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" type="password" placeholder="Trading Password" value={mt5Password} onChange={(e) => setMt5Password(e.target.value)} required />
               <select className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2" value={mt5Mode} onChange={(e) => setMt5Mode(e.target.value as 'demo' | 'live')}>
-                <option value="demo">Demo Account (Recommended)</option>
-                <option value="live">Live Account</option>
+                <option value="demo">Demo Account (recommended for testing)</option>
+                <option value="live">Live Account (analysis only until separately certified)</option>
               </select>
-              <div className="flex gap-2">
-                <button disabled={busy} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg text-xs">Verify &amp; Connect MT5</button>
-                <button type="button" onClick={() => void api.syncMT5().then(() => loadDashboard())} className="bg-slate-800 px-4 py-2 rounded-lg text-xs">Sync Account</button>
-              </div>
+              <button disabled={busy} className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-4 py-2 rounded-lg text-xs">Register Account &amp; Generate Connector Token</button>
             </form>
-            {Boolean(mt5Account?.last_error) && <p className="text-xs text-amber-300 mt-3">Last Worker Status: {String(mt5Account?.last_error)}</p>}
+            {connectorToken && (
+              <div className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
+                <p className="text-xs font-semibold text-amber-200">One-time connector token — copy it now</p>
+                <code className="mt-2 block break-all text-xs text-slate-200">{connectorToken}</code>
+                <button type="button" onClick={() => void navigator.clipboard.writeText(connectorToken)} className="mt-2 rounded bg-slate-800 px-3 py-1.5 text-xs">Copy token</button>
+                <p className="mt-2 text-xs text-slate-400">Place this token in ACEBOT_CONNECTOR_TOKEN in the Windows connector .env file. Never share it publicly.</p>
+              </div>
+            )}
+            {connectorState && (
+              <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Connector Status</span>
+                  <span className={`font-mono font-semibold ${connectorState.connected ? 'text-emerald-400' : 'text-amber-300'}`}>{connectorState.status}</span>
+                </div>
+                {connectorState.last_heartbeat_at && <div className="text-slate-400">Last heartbeat: {new Date(connectorState.last_heartbeat_at).toLocaleString()}</div>}
+                {connectorState.alert && <div className="text-amber-300">{connectorState.alert}</div>}
+              </div>
+            )}
+            {Boolean(mt5Account?.last_error) && <p className="text-xs text-amber-300 mt-3">Connector status: {String(mt5Account?.last_error)}</p>}
+            {Boolean(mt5Account?.id) && (
+              <div className="mt-5 border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-semibold text-sm">Account Trading Authorization</h4>
+                  <span className="text-xs font-mono px-2 py-0.5 rounded bg-slate-800 text-emerald-300">
+                    Current: {String(accountAuthDetail?.mode || 'ANALYSIS_ONLY')}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">Connecting MT5 does not grant trading permission. Live accounts remain analysis-only until separately certified.</p>
+                <select value={accountAuthorization} onChange={(e) => { setAccountAuthorization(e.target.value); setAuthorizationConfirmed(false); setConfirmPhrase(''); }} className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm">
+                  <option value="ANALYSIS_ONLY">Analysis only — no orders</option>
+                  <option value="MANUAL" disabled={mt5Account?.account_mode !== 'demo'}>Manual — every order needs approval (demo only)</option>
+                  <option value="AUTOMATIC" disabled={mt5Account?.account_mode !== 'demo'}>Automatic — execute within my limits (demo only)</option>
+                </select>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <label>Max Lot <input type="number" step="0.01" className="w-full mt-1 bg-slate-950 border border-slate-800 rounded px-2 py-1" value={authLimits.max_lot_size} onChange={(e) => setAuthLimits({ ...authLimits, max_lot_size: Number(e.target.value) })} /></label>
+                  <label>Risk/Trade % <input type="number" step="0.1" className="w-full mt-1 bg-slate-950 border border-slate-800 rounded px-2 py-1" value={authLimits.risk_per_trade_pct} onChange={(e) => setAuthLimits({ ...authLimits, risk_per_trade_pct: Number(e.target.value) })} /></label>
+                  <label>Max Daily Loss % <input type="number" step="0.5" className="w-full mt-1 bg-slate-950 border border-slate-800 rounded px-2 py-1" value={authLimits.max_daily_loss_pct} onChange={(e) => setAuthLimits({ ...authLimits, max_daily_loss_pct: Number(e.target.value) })} /></label>
+                  <label>Max Open Pos <input type="number" className="w-full mt-1 bg-slate-950 border border-slate-800 rounded px-2 py-1" value={authLimits.max_open_positions} onChange={(e) => setAuthLimits({ ...authLimits, max_open_positions: Number(e.target.value) })} /></label>
+                  <label className="col-span-2">Allowed Instruments (comma-separated) <input className="w-full mt-1 bg-slate-950 border border-slate-800 rounded px-2 py-1 font-mono" value={authLimits.allowed_instruments} onChange={(e) => setAuthLimits({ ...authLimits, allowed_instruments: e.target.value })} /></label>
+                </div>
+                {accountAuthorization === 'AUTOMATIC' && accountAuthDetail?.mode === 'MANUAL' && (
+                  <label className="block text-xs text-amber-300">
+                    Type <code className="font-mono font-bold">ENABLE AUTOMATIC</code> to confirm switching from Manual to Automatic:
+                    <input className="w-full mt-1 bg-slate-950 border border-amber-700 rounded px-2 py-1.5 font-mono text-white" value={confirmPhrase} onChange={(e) => setConfirmPhrase(e.target.value)} placeholder="ENABLE AUTOMATIC" />
+                  </label>
+                )}
+                {accountAuthorization !== 'ANALYSIS_ONLY' && <label className="flex items-start gap-2 text-xs text-slate-300"><input type="checkbox" checked={authorizationConfirmed} onChange={(e) => setAuthorizationConfirmed(e.target.checked)} />I explicitly authorize this demo account to trade in the selected mode, subject to these limits.</label>}
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={busy || (accountAuthorization !== 'ANALYSIS_ONLY' && !authorizationConfirmed) || (accountAuthorization === 'AUTOMATIC' && accountAuthDetail?.mode === 'MANUAL' && confirmPhrase !== 'ENABLE AUTOMATIC')} onClick={() => {
+                    void api.setAccountAuthorization(String(mt5Account?.id), {
+                      mode: accountAuthorization,
+                      confirm: authorizationConfirmed,
+                      confirm_phrase: confirmPhrase || undefined,
+                      max_lot_size: authLimits.max_lot_size,
+                      risk_per_trade_pct: authLimits.risk_per_trade_pct,
+                      max_daily_loss_pct: authLimits.max_daily_loss_pct,
+                      max_open_positions: authLimits.max_open_positions,
+                      allowed_instruments: authLimits.allowed_instruments.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean),
+                    })
+                      .then(() => { setAuthorizationConfirmed(false); setConfirmPhrase(''); setNotice('Account authorization updated.'); return loadDashboard(); })
+                      .catch((e) => setError(e instanceof Error ? e.message : 'Could not update account authorization.'));
+                  }} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold disabled:opacity-40">Save account authorization</button>
+                  <button type="button" disabled={busy} onClick={() => {
+                    void api.revokeAccountAuthorization(String(mt5Account?.id))
+                      .then(() => { setNotice('Trading authorization revoked. Pending orders cancelled.'); return loadDashboard(); })
+                      .catch((e) => setError(e instanceof Error ? e.message : 'Revoke failed.'));
+                  }} className="rounded-lg bg-red-800 hover:bg-red-700 px-3 py-2 text-xs font-semibold">Revoke Permission Immediately</button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -688,6 +945,8 @@ export default function App() {
                     ['max_open_trades', 'Max Open Trades'],
                     ['max_lot_size', 'Max Lot Size'],
                     ['max_spread_pips', 'Max Spread (pips)'],
+                    ['trading_hours_start', 'Trading Start Hour (UTC 0-23)'],
+                    ['trading_hours_end', 'Trading End Hour (UTC 0-23)'],
                   ].map(([key, label]) => (
                     <label key={key} className="block">
                       <span className="text-slate-400">{label}</span>

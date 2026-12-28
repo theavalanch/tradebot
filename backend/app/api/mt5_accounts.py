@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 from app.api.deps import enforce_rate_limit, get_verified_user
 from app.core.database import get_db
 from app.core.security import decrypt_secret, encrypt_secret
-from app.models.domain import MT5Account, TradingPermission, User
+from app.models.domain import AccountTradingAuthorization, ConnectorDevice, ConnectorTelemetry, MT5Account, TradingPermission, User
 from app.services.audit import record_audit
+from app.services.execution_queue import enqueue_execution_command
 from app.services.mt5_worker import MT5WorkerClient, MT5WorkerUnavailable
 from app.services.redis_bus import realtime_bus
 from app.services.trade_monitor import trade_monitor
@@ -67,55 +68,11 @@ def get_my_mt5_account(user: User = Depends(get_verified_user), db: Session = De
 
 
 @router.post("/connect")
-def connect_mt5(
-    req: ConnectMT5Request,
-    request: Request,
-    user: User = Depends(get_verified_user),
-    db: Session = Depends(get_db),
-) -> dict:
-    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
-    enc_pw = encrypt_secret(req.password)
-    if acc is None:
-        acc = MT5Account(
-            user_id=user.id,
-            label=req.label.strip(),
-            login=req.login.strip(),
-            server=req.server.strip(),
-            encrypted_password=enc_pw,
-            account_mode=req.account_mode,
-        )
-        db.add(acc)
-        db.flush()
-    else:
-        acc.label = req.label.strip()
-        acc.login = req.login.strip()
-        acc.server = req.server.strip()
-        acc.encrypted_password = enc_pw
-        acc.account_mode = req.account_mode
-
-    try:
-        worker = MT5WorkerClient(acc.id, acc.login, acc.server, req.password)
-        snap = worker.verify_and_snapshot()
-        acc.connection_status = "CONNECTED" if snap["connected"] else "ERROR"
-        acc.account_mode = snap["account_mode"]
-        acc.currency = snap["currency"]
-        acc.leverage = snap["leverage"]
-        acc.balance = snap["balance"]
-        acc.equity = snap["equity"]
-        acc.margin_used = snap["margin_used"]
-        acc.margin_free = snap["margin_free"]
-        acc.last_heartbeat_at = datetime.now(timezone.utc)
-        acc.last_error = None
-    except MT5WorkerUnavailable as exc:
-        acc.connection_status = "ERROR"
-        acc.last_error = str(exc)
-
-    db.commit()
-    db.refresh(acc)
-    ip = request.client.host if request.client else None
-    record_audit(db, "MT5_CONNECT_ATTEMPT", "mt5_account", user_id=user.id, resource_id=acc.id, ip_address=ip, details={"status": acc.connection_status})
-    realtime_bus.publish_sync(user.id, "mt5_status", _serialize_account(acc))
-    return {"account": _serialize_account(acc)}
+def connect_mt5_legacy() -> dict:
+    raise HTTPException(
+        status_code=410,
+        detail="Cloud-side MT5 password connection has been retired. Use /api/mt5/register-local and the Windows Acebot connector. Keep your broker password inside MT5.",
+    )
 
 
 @router.post("/register-local")
@@ -147,11 +104,25 @@ def register_local_mt5(
         acc.account_mode = req.account_mode
         acc.connection_status = "DISCONNECTED"
         acc.last_error = "Waiting for the local Acebot connector."
+    db.flush()
+
+    # Connecting an account must NEVER automatically authorize trading.
+    auth = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.mt5_account_id == acc.id,
+        AccountTradingAuthorization.user_id == user.id,
+    ).first()
+    if not auth:
+        db.add(AccountTradingAuthorization(user_id=user.id, mt5_account_id=acc.id, mode="ANALYSIS_ONLY"))
+    else:
+        auth.mode = "ANALYSIS_ONLY"
+        auth.consented_at = None
+        auth.revoked_at = None
+
     db.commit()
     db.refresh(acc)
     ip = request.client.host if request.client else None
     record_audit(db, "MT5_LOCAL_ACCOUNT_REGISTERED", "mt5_account", user_id=user.id, resource_id=acc.id, ip_address=ip)
-    return {"account": _serialize_account(acc), "next_step": "Register a Windows connector for this account and sign in to MT5 locally."}
+    return {"account": _serialize_account(acc), "authorization_mode": "ANALYSIS_ONLY", "next_step": "Register a Windows connector for this account and sign in to MT5 locally."}
 
 
 @router.post("/disconnect")
@@ -180,6 +151,22 @@ def sync_mt5(user: User = Depends(get_verified_user), db: Session = Depends(get_
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc:
         raise HTTPException(status_code=404, detail="No MT5 account configured.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        import json
+        tel = db.query(ConnectorTelemetry).filter(ConnectorTelemetry.mt5_account_id == acc.id, ConnectorTelemetry.user_id == user.id).first()
+        positions = json.loads(tel.open_positions_json) if tel else []
+        cmd_id = None
+        try:
+            cmd = enqueue_execution_command(db, user_id=user.id, mt5_account_id=acc.id, command_type="SYNC_POSITIONS", payload={"account_id": acc.id}, ttl_seconds=60)
+            cmd_id = cmd.id
+            db.commit()
+        except ValueError:
+            pass
+        return {"account": _serialize_account(acc), "open_positions": positions, "sync_command_id": cmd_id}
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -209,6 +196,17 @@ def get_positions(user: User = Depends(get_verified_user), db: Session = Depends
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         return {"open_positions": [], "historical_deals": []}
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        import json
+        tel = db.query(ConnectorTelemetry).filter(ConnectorTelemetry.mt5_account_id == acc.id, ConnectorTelemetry.user_id == user.id).first()
+        return {
+            "open_positions": json.loads(tel.open_positions_json) if tel else [],
+            "historical_deals": json.loads(tel.historical_deals_json) if tel else [],
+        }
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -227,6 +225,33 @@ def modify_position(
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        if acc.account_mode != "demo":
+            raise HTTPException(status_code=403, detail="Live account position modification is not certified. Live accounts are analysis-only.")
+        auth = db.query(AccountTradingAuthorization).filter(
+            AccountTradingAuthorization.mt5_account_id == acc.id,
+            AccountTradingAuthorization.user_id == user.id,
+        ).first()
+        if not auth or auth.mode == "ANALYSIS_ONLY" or auth.revoked_at is not None:
+            raise HTTPException(status_code=403, detail="Account trading authorization is required to modify positions.")
+        try:
+            cmd = enqueue_execution_command(
+                db,
+                user_id=user.id,
+                mt5_account_id=acc.id,
+                command_type="MODIFY_SL_TP",
+                payload={"ticket": ticket, "stop_loss": req.stop_loss, "take_profit": req.take_profit},
+                ttl_seconds=60,
+            )
+            db.commit()
+            record_audit(db, "POSITION_MODIFY_QUEUED", "mt5_position", user_id=user.id, resource_id=str(ticket), details={"command_id": cmd.id})
+            return {"status": "QUEUED", "command_id": cmd.id, "ticket": ticket}
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -246,6 +271,33 @@ def close_position(
     acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
     if not acc or acc.connection_status != "CONNECTED":
         raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    local_connector = db.query(ConnectorDevice.id).filter(
+        ConnectorDevice.user_id == user.id,
+        ConnectorDevice.mt5_account_id == acc.id,
+    ).first()
+    if local_connector:
+        if acc.account_mode != "demo":
+            raise HTTPException(status_code=403, detail="Live account position closing is not certified. Live accounts are analysis-only.")
+        auth = db.query(AccountTradingAuthorization).filter(
+            AccountTradingAuthorization.mt5_account_id == acc.id,
+            AccountTradingAuthorization.user_id == user.id,
+        ).first()
+        if not auth or auth.mode == "ANALYSIS_ONLY" or auth.revoked_at is not None:
+            raise HTTPException(status_code=403, detail="Account trading authorization is required to close positions.")
+        try:
+            cmd = enqueue_execution_command(
+                db,
+                user_id=user.id,
+                mt5_account_id=acc.id,
+                command_type="CLOSE_POSITION",
+                payload={"ticket": ticket},
+                ttl_seconds=60,
+            )
+            db.commit()
+            record_audit(db, "POSITION_CLOSE_QUEUED", "mt5_position", user_id=user.id, resource_id=str(ticket), details={"command_id": cmd.id})
+            return {"status": "QUEUED", "command_id": cmd.id, "ticket": ticket}
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     pw = decrypt_secret(acc.encrypted_password)
     try:
         worker = MT5WorkerClient(acc.id, acc.login, acc.server, pw)
@@ -253,6 +305,39 @@ def close_position(
         record_audit(db, "POSITION_CLOSED", "mt5_position", user_id=user.id, resource_id=str(ticket), details=res)
         return res
     except MT5WorkerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/positions/{ticket}/breakeven")
+def move_position_breakeven(
+    ticket: int,
+    user: User = Depends(get_verified_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
+    if not acc or acc.connection_status != "CONNECTED":
+        raise HTTPException(status_code=400, detail="MT5 account is not connected.")
+    if acc.account_mode != "demo":
+        raise HTTPException(status_code=403, detail="Live account position modification is not certified. Live accounts are analysis-only.")
+    auth = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.mt5_account_id == acc.id,
+        AccountTradingAuthorization.user_id == user.id,
+    ).first()
+    if not auth or auth.mode == "ANALYSIS_ONLY" or auth.revoked_at is not None:
+        raise HTTPException(status_code=403, detail="Account trading authorization is required to move stop loss to break-even.")
+    try:
+        cmd = enqueue_execution_command(
+            db,
+            user_id=user.id,
+            mt5_account_id=acc.id,
+            command_type="MOVE_BREAKEVEN",
+            payload={"ticket": ticket},
+            ttl_seconds=60,
+        )
+        db.commit()
+        record_audit(db, "POSITION_BREAKEVEN_QUEUED", "mt5_position", user_id=user.id, resource_id=str(ticket), details={"command_id": cmd.id})
+        return {"status": "QUEUED", "command_id": cmd.id, "ticket": ticket}
+    except ValueError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
