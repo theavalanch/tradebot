@@ -87,6 +87,7 @@ export default function App() {
   const [symbol, setSymbol] = useState('EURUSD');
   const [timeframe, setTimeframe] = useState('H1');
   const [instruments, setInstruments] = useState<string[]>(['EURUSD', 'GBPUSD', 'USDJPY', 'XAUUSD', 'BTCUSD']);
+  const [scanResults, setScanResults] = useState<Record<string, unknown>[]>([]);
 
   // Admin state
   const [adminUsers, setAdminUsers] = useState<Record<string, unknown>[]>([]);
@@ -269,6 +270,23 @@ export default function App() {
       await loadDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Analysis failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeepScanAll() {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await api.scanAll(timeframe);
+      setScanResults(res.results);
+      setTab('trading');
+      setNotice(`Deep scan completed across ${res.scanned} pairs (${res.account_mode.toUpperCase()} · ${res.authorization_mode}).`);
+      await loadDashboard();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Deep scan failed.');
     } finally {
       setBusy(false);
     }
@@ -553,6 +571,9 @@ export default function App() {
             <button onClick={() => void handleAnalyze()} disabled={busy} className="col-span-2 sm:col-span-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3 py-2 sm:py-1.5 rounded-lg text-xs">
               Run AI Analysis
             </button>
+            <button onClick={() => void handleDeepScanAll()} disabled={busy} className="col-span-2 sm:col-span-1 bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-3 py-2 sm:py-1.5 rounded-lg text-xs">
+              Deep Scan All Pairs
+            </button>
             <button onClick={() => void api.monitorNow().then((r) => { setNotice(r.actions.length ? `Monitor: ${JSON.stringify(r.actions)}` : 'Monitor checked open trades: no exits needed.'); return loadDashboard(); }).catch((e) => setError(e instanceof Error ? e.message : 'Monitor failed'))} className="bg-slate-800 hover:bg-slate-700 px-3 py-2 sm:py-1.5 rounded-lg text-xs">
               Monitor Trades
             </button>
@@ -632,6 +653,28 @@ export default function App() {
 
         {tab === 'trading' && (
           <div className="space-y-6">
+            {scanResults.length > 0 && (
+              <div className="bg-slate-900 border border-sky-800/60 rounded-xl p-4 overflow-x-auto">
+                <h3 className="font-semibold text-sm mb-3 text-sky-300">Deep Multi-Pair Scan Results ({scanResults.length} pairs)</h3>
+                <table className="w-full text-xs text-left">
+                  <thead className="text-slate-400 border-b border-slate-800">
+                    <tr><th className="py-2">Symbol</th><th>Dir</th><th>Prob</th><th>ADX / RSI</th><th>Entry / SL / TP</th><th>Outcome</th></tr>
+                  </thead>
+                  <tbody>
+                    {scanResults.map((r) => (
+                      <tr key={String(r.symbol)} className="border-b border-slate-800/60">
+                        <td className="py-2 font-mono font-semibold">{String(r.symbol)}</td>
+                        <td className={r.direction === 'BUY' ? 'text-emerald-400 font-semibold' : r.direction === 'SELL' ? 'text-red-400 font-semibold' : 'text-slate-400'}>{String(r.direction)}</td>
+                        <td className="font-mono">{(Number(r.calibrated_probability) * 100).toFixed(1)}%</td>
+                        <td className="font-mono">{String(r.adx_14 ?? '—')} / {String(r.rsi_14 ?? '—')}</td>
+                        <td className="font-mono">{String(r.entry_price)} / {String(r.stop_loss)} / {String(r.take_profit)}</td>
+                        <td className="text-slate-300">{String(r.outcome || '—')}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
               <h3 className="font-semibold text-sm mb-3">AI Multi-Asset Signals</h3>
               <table className="w-full text-xs text-left">

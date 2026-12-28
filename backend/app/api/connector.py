@@ -246,6 +246,23 @@ def register_connector(req: RegisterConnectorRequest, user: User = Depends(get_v
     return {"device_id": device.id, "connector_token": raw_token, "warning": "Copy this token now. It will not be shown again."}
 
 
+@router.get("/verify")
+def verify_connector(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
+    device = _device_from_token(authorization, db)
+    account = db.query(MT5Account).filter(MT5Account.id == device.mt5_account_id, MT5Account.user_id == device.user_id).first()
+    if not account:
+        raise HTTPException(status_code=404, detail="Linked account no longer exists.")
+    return {
+        "authenticated": True,
+        "device_id": device.id,
+        "device_name": device.name,
+        "mt5_account_id": account.id,
+        "login": account.login,
+        "server": account.server,
+        "account_mode": account.account_mode,
+    }
+
+
 @router.post("/heartbeat")
 def heartbeat(req: HeartbeatRequest, authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
     device = _device_from_token(authorization, db)
@@ -317,7 +334,8 @@ def pull_commands(authorization: str | None = Header(default=None), db: Session 
         return {"commands": [], "trading_paused": True, "reason": "Connector heartbeat is stale or offline."}
 
     stale = db.query(ExecutionCommand).filter(
-        ExecutionCommand.connector_device_id == device.id,
+        ExecutionCommand.user_id == device.user_id,
+        ExecutionCommand.mt5_account_id == device.mt5_account_id,
         ExecutionCommand.status == "PENDING",
         ExecutionCommand.expires_at <= now,
     ).all()
@@ -505,7 +523,8 @@ def report_execution(req: ExecutionReportRequest, authorization: str | None = He
         proposal.rejection_reason = f"Partial fill: {filled_vol}/{proposal.volume} lots." if is_partial else None
         command.status = final_outcome
     else:
-        if payload.get("proposal_id"):
+        is_reconcile = req.outcome == "FAILED" and bool(result.get("reconciliation_required"))
+        if payload.get("proposal_id") and not is_reconcile:
             proposal = db.query(TradeProposal).filter(
                 TradeProposal.id == payload["proposal_id"],
                 TradeProposal.user_id == device.user_id,
@@ -513,7 +532,7 @@ def report_execution(req: ExecutionReportRequest, authorization: str | None = He
             if proposal and proposal.status == "QUEUED":
                 proposal.status = "FAILED"
                 proposal.rejection_reason = req.message or "Connector could not execute the order."
-        command.status = req.outcome
+        command.status = "RECONCILIATION_REQUIRED" if is_reconcile else req.outcome
 
     command.result_json = json.dumps({"broker_ticket": req.broker_ticket, "message": req.message, "broker_result": result})
     command.completed_at = utcnow()

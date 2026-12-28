@@ -411,3 +411,42 @@ def test_connector_stale_heartbeat_marks_offline() -> None:
     st = client.get("/api/connector/status", headers={"Authorization": f"Bearer {tok}"}).json()
     assert st["connected"] is False
     assert st["status"] == "OFFLINE"
+
+
+def test_connector_verify_and_deep_scan_all_pairs_auto_and_live() -> None:
+    client = TestClient(app)
+    # 1) Demo account with AUTOMATIC authorization -> deep scan queues PLACE_AUTO_ORDER
+    tok_d, _ = _register_and_login(client, "autoscan_demo@example.com")
+    acc_d, c_tok_d = _setup_local_demo_account(client, tok_d, account_mode="demo")
+    ver = client.get("/api/connector/verify", headers={"Authorization": f"Bearer {c_tok_d}"})
+    assert ver.status_code == 200
+    assert ver.json()["authenticated"] is True
+    assert ver.json()["login"] == "990011"
+
+    _send_heartbeat(client, c_tok_d, account_mode="demo", balance=1000.0)
+    assert client.put(
+        f"/api/connector/accounts/{acc_d}/authorization",
+        headers={"Authorization": f"Bearer {tok_d}"},
+        json={"mode": "AUTOMATIC", "confirm": True, "max_lot_size": 0.1, "risk_per_trade_pct": 1.0, "max_daily_loss_pct": 5.0, "max_open_positions": 3, "allowed_instruments": ["EURUSD"]},
+    ).status_code == 200
+
+    scan_demo = client.post("/api/ai/scan-all", headers={"Authorization": f"Bearer {tok_d}"}, json={"timeframe": "H1"})
+    assert scan_demo.status_code == 200
+    body_d = scan_demo.json()
+    assert body_d["scanned"] == 1
+    assert body_d["results"][0]["symbol"] == "EURUSD"
+    assert body_d["results"][0]["adx_14"] is not None
+
+    # 2) Live account -> connector authenticates & scans in LIVE_READ_ONLY without queueing orders
+    tok_l, _ = _register_and_login(client, "autoscan_live@example.com")
+    _, c_tok_l = _setup_local_demo_account(client, tok_l, account_mode="live")
+    ver_l = client.get("/api/connector/verify", headers={"Authorization": f"Bearer {c_tok_l}"})
+    assert ver_l.status_code == 200
+    assert ver_l.json()["account_mode"] == "live"
+    _send_heartbeat(client, c_tok_l, account_mode="live", balance=2000.0)
+
+    scan_live = client.post("/api/ai/scan-all", headers={"Authorization": f"Bearer {tok_l}"}, json={"timeframe": "H1"})
+    assert scan_live.status_code == 200
+    assert scan_live.json()["account_mode"] == "live"
+    assert scan_live.json()["results"][0]["outcome"] in ("LIVE_READ_ONLY", "SIGNAL_WAIT")
+    assert len(client.get("/api/connector/commands", headers={"Authorization": f"Bearer {tok_l}"}).json()["commands"]) == 0

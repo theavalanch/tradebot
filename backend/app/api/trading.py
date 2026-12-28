@@ -12,7 +12,7 @@ from app.api.deps import enforce_rate_limit, get_verified_user
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import decrypt_secret
-from app.engine.ai_engine import ALL_SUPPORTED_INSTRUMENTS, generate_multi_asset_signal
+from app.engine.ai_engine import ALL_SUPPORTED_INSTRUMENTS, deep_scan_all_pairs, generate_multi_asset_signal
 from app.engine.backtester import run_advanced_backtest
 from app.engine.risk_engine import evaluate_leverage_and_risk
 from app.models.domain import (
@@ -170,6 +170,148 @@ def update_risk(
     db.commit()
     record_audit(db, "RISK_UPDATED", "risk_settings", user_id=user.id, details={"emergency_stop": req.emergency_stop})
     return get_risk(user=user, db=db)
+
+
+class ScanAllRequest(BaseModel):
+    timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"] = "H1"
+
+
+@router.post("/ai/scan-all")
+def scan_all_pairs(
+    req: ScanAllRequest,
+    user: User = Depends(get_verified_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    perm = db.query(TradingPermission).filter(TradingPermission.user_id == user.id).first()
+    mode = perm.mode if perm else "APPROVAL_MODE"
+    if mode == "DISCONNECTED":
+        raise HTTPException(status_code=403, detail="Account is DISCONNECTED. Reconnect and update permissions first.")
+
+    acc = db.query(MT5Account).filter(MT5Account.user_id == user.id).first()
+    if not acc or acc.connection_status != "CONNECTED":
+        raise HTTPException(status_code=400, detail="Connect your MT5 account to run deep multi-pair analysis.")
+
+    auth = db.query(AccountTradingAuthorization).filter(
+        AccountTradingAuthorization.mt5_account_id == acc.id,
+        AccountTradingAuthorization.user_id == user.id,
+    ).first()
+    auth_mode = auth.mode if (auth and auth.revoked_at is None) else "ANALYSIS_ONLY"
+    risk = db.query(RiskSetting).filter(RiskSetting.user_id == user.id).first() or RiskSetting(user_id=user.id)
+
+    tel = db.query(ConnectorTelemetry).filter(
+        ConnectorTelemetry.mt5_account_id == acc.id,
+        ConnectorTelemetry.user_id == user.id,
+    ).first()
+    market_data = json.loads(tel.market_data_json) if tel else {}
+    if not market_data:
+        raise HTTPException(status_code=503, detail="Waiting for multi-pair market data from your Windows MT5 connector heartbeat.")
+
+    open_trades = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "OPEN").all()
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    today_closed = db.query(Trade).filter(Trade.user_id == user.id, Trade.status == "CLOSED", Trade.closed_at >= today_start).all()
+    daily_pnl = sum(t.pnl for t in today_closed)
+
+    ranked = deep_scan_all_pairs(market_data, primary_tf=req.timeframe)
+    out_results: list[dict] = []
+    for sig_data in ranked:
+        spec = dict(sig_data.pop("spec", {}) or {})
+        spec.setdefault("symbol", sig_data["symbol"])
+        spec.setdefault("spread_pips", sig_data["spread_pips"])
+        spec.setdefault("volume_min", 0.01)
+        spec.setdefault("volume_max", 10.0)
+        spec.setdefault("volume_step", 0.01)
+        spec.setdefault("contract_size", 100_000.0)
+        spec.setdefault("tick_size", 0.00001)
+        spec.setdefault("tick_value", 1.0)
+
+        eval_side = (sig_data["direction"] if sig_data["direction"] in ("BUY", "SELL") else sig_data.get("suggested_side", "BUY")).lower()
+        feasibility = evaluate_leverage_and_risk(
+            account=acc,
+            risk=risk,
+            symbol=sig_data["symbol"],
+            side=eval_side,
+            entry_price=sig_data["entry_price"],
+            stop_loss=sig_data["stop_loss"],
+            spread_pips=spec["spread_pips"],
+            symbol_spec=spec,
+            open_trades=open_trades,
+            daily_realized_pnl=daily_pnl,
+            account_auth=auth,
+        )
+        outcome = "SIGNAL_WAIT"
+        if sig_data["direction"] in ("BUY", "SELL"):
+            if not feasibility.allowed:
+                outcome = f"REJECTED: {feasibility.rejection_reason}"
+            elif acc.account_mode != "demo":
+                outcome = "LIVE_READ_ONLY"
+            elif auth_mode == "AUTOMATIC" and mode not in ("VIEW_ONLY", "PAUSE_TRADING"):
+                prop = TradeProposal(
+                    user_id=user.id,
+                    mt5_account_id=acc.id,
+                    symbol=sig_data["symbol"],
+                    side=sig_data["direction"].lower(),
+                    volume=feasibility.volume,
+                    entry_price=sig_data["entry_price"],
+                    stop_loss=sig_data["stop_loss"],
+                    take_profit=sig_data["take_profit"],
+                    rr_ratio=sig_data["rr_ratio"] or 2.0,
+                    calibrated_probability=sig_data["calibrated_probability"],
+                    margin_required=feasibility.margin_required,
+                    estimated_risk_amount=feasibility.estimated_risk_amount,
+                    expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+                    status="QUEUED",
+                )
+                db.add(prop)
+                db.flush()
+                try:
+                    enqueue_execution_command(
+                        db,
+                        user_id=user.id,
+                        mt5_account_id=acc.id,
+                        command_type="PLACE_AUTO_ORDER",
+                        payload={
+                            "proposal_id": prop.id,
+                            "symbol": prop.symbol,
+                            "side": prop.side,
+                            "volume": float(prop.volume),
+                            "stop_loss": float(prop.stop_loss),
+                            "take_profit": float(prop.take_profit),
+                            "mode": "mt5",
+                        },
+                        ttl_seconds=60,
+                    )
+                    outcome = f"QUEUED_AUTO ({prop.volume} lots)"
+                except ValueError as exc:
+                    prop.status = "REJECTED"
+                    prop.rejection_reason = str(exc)
+                    outcome = f"BLOCKED: {exc}"
+            elif auth_mode == "MANUAL":
+                outcome = "ELIGIBLE_MANUAL"
+            else:
+                outcome = "ANALYSIS_ONLY"
+
+        out_results.append(
+            {
+                "symbol": sig_data["symbol"],
+                "timeframe": sig_data["timeframe"],
+                "direction": sig_data["direction"],
+                "calibrated_probability": sig_data["calibrated_probability"],
+                "entry_price": sig_data["entry_price"],
+                "stop_loss": sig_data["stop_loss"],
+                "take_profit": sig_data["take_profit"],
+                "adx_14": sig_data["indicators"].get("adx_14"),
+                "rsi_14": sig_data["indicators"].get("rsi_14"),
+                "advice": sig_data["advice"],
+                "outcome": outcome,
+            }
+        )
+    db.commit()
+    return {
+        "scanned": len(out_results),
+        "account_mode": acc.account_mode,
+        "authorization_mode": auth_mode,
+        "results": out_results,
+    }
 
 
 @router.post("/ai/analyze")

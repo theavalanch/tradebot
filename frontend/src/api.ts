@@ -100,6 +100,8 @@ export const api = {
   instruments: () => req<{ instruments: string[] }>('/api/instruments'),
   analyze: (symbol: string, timeframe: string) =>
     req<Record<string, unknown>>('/api/ai/analyze', { method: 'POST', body: JSON.stringify({ symbol, timeframe }) }),
+  scanAll: (timeframe: string) =>
+    req<{ scanned: number; account_mode: string; authorization_mode: string; results: Record<string, unknown>[] }>('/api/ai/scan-all', { method: 'POST', body: JSON.stringify({ timeframe }) }),
   signals: () => req<{ signals: Record<string, unknown>[] }>('/api/signals'),
   executeSignal: (id: string, side: 'buy' | 'sell', mode: 'mt5' | 'paper' = 'mt5') =>
     req<Record<string, unknown>>(`/api/signals/${id}/execute`, { method: 'POST', body: JSON.stringify({ side, mode }) }),

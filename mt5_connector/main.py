@@ -22,7 +22,14 @@ TOKEN = os.environ.get("ACEBOT_CONNECTOR_TOKEN", "")
 POLL_SECONDS = max(2, int(os.environ.get("ACEBOT_POLL_SECONDS", "5")))
 HEARTBEAT_SECONDS = max(5, int(os.environ.get("ACEBOT_HEARTBEAT_SECONDS", "15")))
 EXECUTION_ENABLED = os.environ.get("ACEBOT_ENABLE_ORDER_EXECUTION", "false").lower() == "true"
-SYMBOLS = [s.strip().upper() for s in os.environ.get("ACEBOT_SYMBOLS", "EURUSD,GBPUSD,USDJPY,XAUUSD").split(",") if s.strip()]
+SYMBOLS = [
+    s.strip().upper()
+    for s in os.environ.get(
+        "ACEBOT_SYMBOLS",
+        "EURUSD,GBPUSD,USDJPY,AUDUSD,NZDUSD,USDCAD,USDCHF,EURJPY,GBPJPY,EURGBP,XAUUSD,XAGUSD,BTCUSD,ETHUSD",
+    ).split(",")
+    if s.strip()
+]
 
 
 def _pip_size(symbol: str) -> float:
@@ -343,10 +350,16 @@ async def run() -> None:
     if not API_URL or not TOKEN:
         raise RuntimeError("Set ACEBOT_API_URL and ACEBOT_CONNECTOR_TOKEN in the connector .env file.")
     terminal = MT5Terminal()
-    headers = {"Authorization": f"Bearer {TOKEN}"}
+    headers = {"Authorization": f"Bearer {TOKEN}", "Bypass-Tunnel-Reminder": "true"}
     last_heartbeat = 0.0
     async with httpx.AsyncClient(base_url=API_URL, headers=headers, timeout=15.0) as client:
-        print(f"Acebot connector started. Local demo execution enabled: {EXECUTION_ENABLED}")
+        verify_res = await client.get("/api/connector/verify")
+        verify_res.raise_for_status()
+        vinfo = verify_res.json()
+        print(
+            f"Acebot connector authenticated: {vinfo.get('login')} @ {vinfo.get('server')} "
+            f"({vinfo.get('account_mode')}) | Local demo execution enabled: {EXECUTION_ENABLED}"
+        )
         while True:
             try:
                 now = time.monotonic()
@@ -377,7 +390,18 @@ async def run() -> None:
                         posted.raise_for_status()
                         print(f"Command {command['command_id']}: {posted.json().get('status')}")
                     except Exception as exc:
-                        print(f"Command {command.get('command_id')} requires reconciliation: {exc}")
+                        msg = str(exc)
+                        needs_reconcile = "reconciliation required" in msg.lower() or "no result" in msg.lower()
+                        print(f"Command {command.get('command_id')} failed ({'reconcile' if needs_reconcile else 'terminal'}): {msg}")
+                        await client.post(
+                            "/api/connector/executions/report",
+                            json={
+                                "command_id": command["command_id"],
+                                "outcome": "FAILED",
+                                "message": msg[:900],
+                                "broker_result": {"reconciliation_required": needs_reconcile},
+                            },
+                        )
                 await asyncio.sleep(POLL_SECONDS)
             except (httpx.HTTPError, RuntimeError) as exc:
                 print(f"Connector warning: {exc}")
